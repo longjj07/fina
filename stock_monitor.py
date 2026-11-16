@@ -23,6 +23,7 @@ import csv
 import importlib.util
 import json
 import logging
+import logging.handlers
 import math
 import os
 import queue
@@ -42,6 +43,11 @@ try:
     import factor_engine
 except Exception:
     factor_engine = None
+
+try:
+    import executor as binance_exec
+except Exception:
+    binance_exec = None
 
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -273,15 +279,28 @@ def fetch_quotes_auto(items):
 
 # 运行错误日志(排查界面/线程异常; 零依赖)
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_monitor.log")
-_LOG = logging.getLogger("fina")
-_LOG.setLevel(logging.INFO)
-if not _LOG.handlers:
-    try:
-        _lh = logging.FileHandler(LOG_FILE, encoding="utf-8")
-        _lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        _LOG.addHandler(_lh)
-    except Exception:
-        pass
+
+
+def _file_logger(name, filename, max_bytes=2 * 1024 * 1024, backups=3):
+    lg = logging.getLogger(name)
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    if not lg.handlers:
+        try:
+            h = logging.handlers.RotatingFileHandler(
+                filename, maxBytes=max_bytes, backupCount=backups,
+                encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            lg.addHandler(h)
+        except Exception:
+            pass
+    return lg
+
+
+_LOG = _file_logger("fina", LOG_FILE)
+# 币安操作日志单独落盘, 不在界面展示
+BN_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "binance.log")
+_BN_LOG = _file_logger("fina.binance", BN_LOG_FILE)
 
 
 def _log_thread_error(args):
@@ -2246,6 +2265,71 @@ def _eval_atr(highs, lows, closes, n=14):
     return sum(trs[-n:]) / n
 
 
+def _eval_kdj(highs, lows, closes, n=9):
+    if len(closes) < n:
+        return None, None, None
+    k = d = 50.0
+    for i in range(n - 1, len(closes)):
+        hh, ll = max(highs[i - n + 1:i + 1]), min(lows[i - n + 1:i + 1])
+        rsv = 50.0 if hh <= ll else (closes[i] - ll) / (hh - ll) * 100.0
+        k = (2.0 * k + rsv) / 3.0
+        d = (2.0 * d + k) / 3.0
+    return k, d, 3.0 * k - 2.0 * d
+
+
+def _eval_adx(highs, lows, closes, n=14):
+    if len(closes) < n + 2:
+        return None, None, None
+    tr, pdm, ndm = [], [], []
+    for i in range(1, len(closes)):
+        tr.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]),
+                      abs(lows[i] - closes[i - 1])))
+        up, dn = highs[i] - highs[i - 1], lows[i - 1] - lows[i]
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        ndm.append(dn if dn > up and dn > 0 else 0.0)
+    atr, sp, sn = sum(tr[:n]), sum(pdm[:n]), sum(ndm[:n])
+    dxs = []
+    for i in range(n, len(tr)):
+        atr = atr - atr / n + tr[i]
+        sp = sp - sp / n + pdm[i]
+        sn = sn - sn / n + ndm[i]
+        pdi = 100.0 * sp / atr if atr > 0 else 0.0
+        ndi = 100.0 * sn / atr if atr > 0 else 0.0
+        s = pdi + ndi
+        dxs.append(0.0 if s <= 0 else 100.0 * abs(pdi - ndi) / s)
+    if atr <= 0:
+        return None, None, None
+    adx = sum(dxs[-n:]) / len(dxs[-n:]) if dxs else None
+    return 100.0 * sp / atr, 100.0 * sn / atr, adx
+
+
+def _eval_cci(highs, lows, closes, n=20):
+    if len(closes) < n:
+        return None
+    tp = [(highs[i] + lows[i] + closes[i]) / 3.0 for i in range(len(closes))]
+    ma = sum(tp[-n:]) / n
+    md = sum(abs(tp[j] - ma) for j in range(len(tp) - n, len(tp))) / n
+    return None if md <= 0 else (tp[-1] - ma) / (0.015 * md)
+
+
+def _eval_wr(highs, lows, closes, n=14):
+    if len(closes) < n:
+        return None
+    hh, ll = max(highs[-n:]), min(lows[-n:])
+    return None if hh <= ll else (hh - closes[-1]) / (hh - ll) * 100.0
+
+
+def _eval_trix(closes, n=12):
+    if len(closes) < n * 2:
+        return None
+    e1 = _eval_ema(closes, n)
+    e2 = _eval_ema(e1, n)
+    e3 = _eval_ema(e2, n)
+    if len(e3) < 2 or not e3[-2]:
+        return None
+    return e3[-1] / e3[-2] - 1.0
+
+
 def technical_snapshot(bars, price=None):
     bars = [b for b in bars if b.get("close") is not None]
     if len(bars) < 25:
@@ -2310,6 +2394,30 @@ def technical_snapshot(bars, price=None):
     stop = buy_low - 0.8 * atr
     resistance = high20 if high20 > price else high60
     target = max(resistance, buy_high + 2 * atr)
+    # 指标交叉信号(当日)
+    kdj_k, kdj_d, kdj_j = _eval_kdj(highs, lows, closes)
+    pdi, ndi, adx = _eval_adx(highs, lows, closes)
+    cci = _eval_cci(highs, lows, closes)
+    wr = _eval_wr(highs, lows, closes)
+    trix = _eval_trix(closes)
+    dif_prev = dea_prev = None
+    if len(dif) >= 2 and len(dea) >= 2:
+        dif_prev, dea_prev = dif[-2], dea[-2]
+    macd_cross = 0
+    if dif_prev is not None and dea_prev is not None:
+        prev = dif_prev - dea_prev
+        cur = dif[-1] - dea[-1]
+        macd_cross = 1 if prev <= 0 < cur else (-1 if prev >= 0 > cur else 0)
+    kdj_cross = 0
+    if kdj_k is not None and kdj_d is not None:
+        k_prev, d_prev, _j = _eval_kdj(highs[:-1], lows[:-1], closes[:-1])
+        if k_prev is not None:
+            prev = k_prev - d_prev
+            cur = kdj_k - kdj_d
+            kdj_cross = 1 if prev <= 0 < cur else (-1 if prev >= 0 > cur else 0)
+    vol5 = sum(vols[-5:]) / 5.0 if len(vols) >= 5 else None
+    vol20ma = sum(vols[-20:]) / 20.0 if len(vols) >= 20 else None
+    vol_ratio = (vol5 / vol20ma) if (vol5 and vol20ma) else None
     return {
         "bars": len(bars), "price": price,
         "ma5": ma5, "ma10": ma10, "ma20": ma20, "ma60": ma60,
@@ -2319,6 +2427,11 @@ def technical_snapshot(bars, price=None):
         "high20": high20, "low20": low20, "high60": high60, "low60": low60,
         "close_pos20": close_pos20, "trend": trend, "style": style,
         "buy_low": buy_low, "buy_high": buy_high, "stop": stop, "target": target,
+        "dif": dif[-1] if dif else None, "dea": dea[-1] if dea else None,
+        "macd_cross": macd_cross,
+        "kdj_k": kdj_k, "kdj_d": kdj_d, "kdj_j": kdj_j, "kdj_cross": kdj_cross,
+        "adx": adx, "pdi": pdi, "ndi": ndi, "cci": cci, "wr": wr, "trix": trix,
+        "vol_ratio": vol_ratio,
     }
 
 
@@ -2423,6 +2536,19 @@ def collect_evaluation(code, quote=None, factor_row=None):
             score += 4
         if tech.get("macd_hist") is not None and tech["macd_hist"] > 0:
             score += 6
+        cross = tech.get("macd_cross") or 0
+        if cross > 0:
+            score += 3
+        elif cross < 0:
+            score -= 3
+        kcross = tech.get("kdj_cross") or 0
+        if kcross > 0:
+            score += 2
+        elif kcross < 0:
+            score -= 2
+        adx = tech.get("adx")
+        if adx is not None and adx >= 25:
+            score += 3 if (tech.get("pdi") or 0) > (tech.get("ndi") or 0) else -3
         if tech.get("ret20") is not None and tech["ret20"] > 0:
             score += 4
         if tech.get("ret5") is not None and tech["ret5"] > 0:
@@ -2617,6 +2743,28 @@ def format_evaluation(ev):
                      f"60日区间 {pf(t.get('low60'))} ~ {pf(t.get('high60'))}")
         add("muted", f"趋势 {t.get('trend')}  ·  收盘位置 {t.get('close_pos20', 0) * 100:.0f}%  "
                      f"·  布林 {pf(t.get('boll_low'))} ~ {pf(t.get('boll_up'))}")
+        bits = []
+        if t.get("dif") is not None and t.get("dea") is not None:
+            state = "多头" if t["dif"] > t["dea"] else "空头"
+            cross = t.get("macd_cross") or 0
+            bits.append("MACD " + state + ("金叉" if cross > 0 else "死叉" if cross < 0 else ""))
+        if t.get("kdj_k") is not None:
+            cross = t.get("kdj_cross") or 0
+            bits.append(f"KDJ K{t['kdj_k']:.0f}/D{t['kdj_d']:.0f}/J{t['kdj_j']:.0f}"
+                        + ("金叉" if cross > 0 else "死叉" if cross < 0 else ""))
+        if t.get("adx") is not None:
+            bits.append(f"ADX {t['adx']:.0f} (+DI {t.get('pdi') or 0:.0f}"
+                        f"/-DI {t.get('ndi') or 0:.0f})")
+        if t.get("cci") is not None:
+            bits.append(f"CCI {t['cci']:+.0f}")
+        if t.get("wr") is not None:
+            bits.append(f"WR {t['wr']:.0f}")
+        if t.get("trix") is not None:
+            bits.append(f"TRIX {t['trix'] * 100:+.2f}%")
+        if t.get("vol_ratio") is not None:
+            bits.append(f"量均线 {t['vol_ratio']:.2f}")
+        if bits:
+            add("muted", "技术指标：" + " · ".join(bits))
 
     add("h", "风险提示")
     add("warn", "区间基于均线/ATR/支撑压力估算；若放量跌破止损或出现重大利空，应放弃计划。")
@@ -3062,6 +3210,14 @@ class StockMonitorApp:
         self.factor_sort_desc = True
         self.factor_stat_sort_col = None
         self.factor_stat_sort_desc = True
+        # 币安交易
+        self._bn_queue = queue.Queue()
+        self._bn_busy = False
+        self.bn_client = None
+        self.bn_plan = []
+        self._bn_live_busy = False
+        self._bn_live_err = 0
+        self._bn_live_job = None
 
         self._load_config()
         self._build_ui()
@@ -3069,6 +3225,7 @@ class StockMonitorApp:
         self.root.after(250, self._screen_pump)
         self.root.after(300, self._factor_pump)
         self.root.after(350, self._eval_pump)
+        self.root.after(400, self._bn_pump)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.report_callback_exception = self._on_ui_error
 
@@ -3086,7 +3243,7 @@ class StockMonitorApp:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             self.watchlist = [str(t).upper() for t in cfg.get("watchlist", DEFAULT_WATCHLIST)]
-            self.interval = int(cfg.get("interval", 5))
+            self.interval = int(cfg.get("interval", 1))
             self.cn_color = bool(cfg.get("cn_color", True))
             self.screen_market = str(cfg.get("screen_market", "a"))
             if self.screen_market not in ("a", "us", "etf"):
@@ -3112,6 +3269,7 @@ class StockMonitorApp:
             self.factor_threshold = _cf("factor_threshold", 60.0, 0.0, 100.0)
             self.factor_exclude_st = bool(cfg.get("factor_exclude_st", True))
             self.factor_exclude_limit = bool(cfg.get("factor_exclude_limit", True))
+            self.factor_neutralize = bool(cfg.get("factor_neutralize", False))
             _ma = str(cfg.get("factor_ma", "全部"))
             _ma = {"上20": "站上MA20", "下20": "跌破MA20"}.get(_ma, _ma)
             _valid = ("全部", "站上MA5", "跌破MA5", "站上MA10", "跌破MA10",
@@ -3126,7 +3284,7 @@ class StockMonitorApp:
             self.factor_show_n = _ci("factor_show_n", 50, 20, 100)
         except Exception:
             self.watchlist = list(DEFAULT_WATCHLIST)
-            self.interval = 5
+            self.interval = 1
             self.cn_color = True
             self.screen_market = "a"
             self.wencai_cookie = ""
@@ -3137,14 +3295,21 @@ class StockMonitorApp:
             self.factor_threshold = 60.0
             self.factor_exclude_st = True
             self.factor_exclude_limit = True
+            self.factor_neutralize = False
             self.factor_ma = "全部"
             self.factor_vol = "全部"
             self.factor_market = "all"
             self.factor_show_n = 50
-        self.interval = max(3, min(3600, self.interval))
+        self.interval = max(1, min(3600, self.interval))
 
     def _save_config(self):
         try:
+            # 覆盖前留一份备份, 便于误操作/异常后恢复自选列表
+            if os.path.exists(CONFIG_FILE):
+                try:
+                    shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
+                except Exception:
+                    pass
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump({"watchlist": self.watchlist, "interval": self.interval,
                            "cn_color": self.cn_color,
@@ -3157,6 +3322,7 @@ class StockMonitorApp:
                            "factor_threshold": getattr(self, "factor_threshold", 60.0),
                            "factor_exclude_st": getattr(self, "factor_exclude_st", True),
                            "factor_exclude_limit": getattr(self, "factor_exclude_limit", True),
+                           "factor_neutralize": getattr(self, "factor_neutralize", False),
                            "factor_ma": getattr(self, "factor_ma", "全部"),
                            "factor_vol": getattr(self, "factor_vol", "全部"),
                            "factor_market": getattr(self, "factor_market", "a"),
@@ -3268,18 +3434,21 @@ class StockMonitorApp:
         self.tab_screen = ttk.Frame(nb)
         self.tab_factor = ttk.Frame(nb)
         self.tab_eval = ttk.Frame(nb)
+        self.tab_binance = ttk.Frame(nb)
         self.tab_feed = ttk.Frame(nb)
         self.tab_wencai = ttk.Frame(nb)
         nb.add(self.tab_watch, text="  自选盯盘  ")
         nb.add(self.tab_screen, text="  选股器(A股)  ")
         nb.add(self.tab_factor, text="  因子选股  ")
         nb.add(self.tab_eval, text="  综合评估  ")
+        nb.add(self.tab_binance, text="  币安交易  ")
         nb.add(self.tab_feed, text="  7x24快讯  ")
         nb.add(self.tab_wencai, text="  问财选股  ")
         self._build_watch_tab()
         self._build_screen_tab()
         self._build_factor_tab()
         self._build_eval_tab()
+        self._build_binance_tab()
         self._build_feed_tab()
         self._build_wencai_tab()
 
@@ -3314,7 +3483,7 @@ class StockMonitorApp:
         ttk.Button(ctrl, text="立即刷新", command=self._refresh_now).pack(side="left", padx=2)
         ttk.Label(ctrl, text="  刷新间隔(秒):").pack(side="left")
         self.interval_var = tk.StringVar(value=str(self.interval))
-        ttk.Spinbox(ctrl, from_=3, to=3600, textvariable=self.interval_var,
+        ttk.Spinbox(ctrl, from_=1, to=3600, textvariable=self.interval_var,
                     width=6, command=self._apply_interval).pack(side="left")
         self.color_var = tk.BooleanVar(value=self.cn_color)
         ttk.Checkbutton(ctrl, text="红涨绿跌", variable=self.color_var,
@@ -3356,6 +3525,7 @@ class StockMonitorApp:
 
     def _worker(self):
         while not self._stop:
+            started = time.time()
             try:
                 res = self._fetch_all()
                 res["ts"] = time.strftime("%H:%M:%S")
@@ -3363,7 +3533,9 @@ class StockMonitorApp:
             except Exception as e:
                 print("抓取异常:", e)
                 _LOG.exception("自选行情抓取异常")
-            self._refresh_event.wait(timeout=self.interval)
+            # 固定节拍: 抓取耗时计入间隔, 1 秒档不会被网络耗时拖成 2 秒
+            wait = max(0.2, self.interval - (time.time() - started))
+            self._refresh_event.wait(timeout=wait)
             self._refresh_event.clear()
 
     def _fetch_all(self):
@@ -3571,9 +3743,9 @@ class StockMonitorApp:
 
     def _apply_interval(self):
         try:
-            self.interval = max(3, min(3600, int(self.interval_var.get())))
+            self.interval = max(1, min(3600, int(self.interval_var.get())))
         except ValueError:
-            self.interval = 5
+            self.interval = 1
         self.interval_var.set(str(self.interval))
         self._save_config()
         self._refresh_event.set()
@@ -4835,6 +5007,10 @@ class StockMonitorApp:
         self.factor_exclude_limit_var = tk.BooleanVar(value=self.factor_exclude_limit)
         self.factor_limit_chk = add(ttk.Checkbutton(top, text="排除涨停",
                                                     variable=self.factor_exclude_limit_var))
+        self.factor_neutralize_var = tk.BooleanVar(
+            value=getattr(self, "factor_neutralize", False))
+        add(ttk.Checkbutton(top, text="行业/规模中性",
+                            variable=self.factor_neutralize_var))
         self.factor_buy_only_var = tk.BooleanVar(value=False)
         add(ttk.Checkbutton(top, text="仅看买入候选",
                             variable=self.factor_buy_only_var))
@@ -4863,6 +5039,8 @@ class StockMonitorApp:
                                                 state="disabled"))
         add(ttk.Button(top, text="评价选中", command=self._eval_selected_factor))
         add(ttk.Button(top, text="量能回测", command=self._show_volume_analysis))
+        add(ttk.Button(top, text="逻辑质检", command=self._show_factor_logic))
+        add(ttk.Button(top, text="LLM提示词", command=self._export_llm_prompt))
         add(ttk.Button(top, text="导出CSV", command=self._export_factor_csv))
 
         info = ttk.Frame(self.tab_factor, padding=(8, 0))
@@ -4878,17 +5056,17 @@ class StockMonitorApp:
 
         sf = ttk.LabelFrame(paned, text="因子有效性 (RankIC / ICIR / 样本外)", padding=(4, 2))
         fcols = ("name", "category", "mean_ic", "icir", "t", "coverage",
-                 "recent_ic", "win_rate", "direction", "weight", "status")
+                 "recent_ic", "win_rate", "direction", "logic", "weight", "status")
         fheaders = ("因子", "类别", "平均IC", "ICIR", "t值", "覆盖率",
-                    "近20日IC", "IC胜率", "方向", "权重", "状态")
-        fwidths = (150, 62, 66, 58, 52, 58, 68, 60, 50, 58, 190)
+                    "近20日IC", "IC胜率", "方向", "逻辑", "权重", "状态")
+        fwidths = (150, 62, 66, 58, 52, 58, 68, 60, 50, 58, 58, 170)
         self.factor_stat_cols = fcols
         self.factor_stat_headers = dict(zip(fcols, fheaders))
         self.fstats_tree = ttk.Treeview(sf, columns=fcols, show="headings", height=8)
         for c, h, w in zip(fcols, fheaders, fwidths):
             self.fstats_tree.heading(c, text=h, command=lambda col=c: self._sort_factor_stats(col))
             self.fstats_tree.column(c, width=w, anchor="e")
-        for c in ("name", "category", "status"):
+        for c in ("name", "category", "logic", "status"):
             self.fstats_tree.column(c, anchor="w")
         fsb = ttk.Scrollbar(sf, orient="vertical", command=self.fstats_tree.yview)
         self.fstats_tree.configure(yscrollcommand=fsb.set)
@@ -4912,12 +5090,12 @@ class StockMonitorApp:
 
         rcols = ("rank", "code", "name", "price", "pct", "score", "ma", "vol2",
                  "advice", "evidence", "mom", "trend", "vol", "liq",
-                 "pattern", "market", "top", "industry", "concept", "asof")
+                 "pattern", "market", "ind", "top", "industry", "concept", "asof")
         rheaders = ("排名", "代码", "名称", "现价", "涨跌幅", "因子得分", "均线", "量/前2日",
                     "次日建议", "模型证据", "动量", "趋势", "波动", "流动性",
-                    "形态", "市场", "主要贡献", "行业", "概念/板块", "数据日")
+                    "形态", "市场", "指标", "主要贡献", "行业", "概念/板块", "数据日")
         rwidths = (44, 66, 96, 70, 68, 62, 92, 76, 84, 62, 50, 50, 50, 54,
-                   50, 50, 190, 78, 190, 78)
+                   50, 50, 50, 190, 78, 190, 78)
         self.factor_cols = rcols
         self.factor_headers = dict(zip(rcols, rheaders))
         rbox = ttk.Frame(rf)
@@ -4972,6 +5150,7 @@ class StockMonitorApp:
                                                        self.factor_threshold)))
         self.factor_exclude_st = bool(self.factor_exclude_st_var.get())
         self.factor_exclude_limit = bool(self.factor_exclude_limit_var.get())
+        self.factor_neutralize = bool(self.factor_neutralize_var.get())
         _ma = self.factor_ma_var.get() or "全部"
         _ma = {"上20": "站上MA20", "下20": "跌破MA20"}.get(_ma, _ma)
         _valid = ("全部", "站上MA5", "跌破MA5", "站上MA10", "跌破MA10",
@@ -5026,6 +5205,7 @@ class StockMonitorApp:
         horizon = self.factor_horizon
         exclude_st = self.factor_exclude_st
         exclude_limit = self.factor_exclude_limit
+        neutralize = getattr(self, "factor_neutralize", False)
         market = self.factor_market
         threshold = self.factor_threshold
         self._factor_busy = True
@@ -5043,6 +5223,7 @@ class StockMonitorApp:
                     limit=limit, lookback=lookback, horizon=horizon,
                     exclude_st=exclude_st, exclude_limit_up=exclude_limit,
                     threshold=threshold, market=market,
+                    neutralize=neutralize, industry_neutral=neutralize,
                     workers=10 if market == "us" else 4,
                     progress_cb=progress,
                     cancel_event=self._factor_cancel)
@@ -5132,15 +5313,23 @@ class StockMonitorApp:
         n_caution = sum(1 for r in self.factor_rows if r.get("advice") == "谨慎候选")
         parts.append(f"次日买入候选 {n_buy}（强 {n_strong}，谨慎 {n_caution}）")
         if oos is not None:
-            parts.append(f"样本外IC {oos:+.3f}")
+            parts.append(f"{'诊断IC' if meta.get('fallback') else '样本外IC'} {oos:+.3f}")
+        if meta.get("fallback"):
+            parts.append("样本外诊断")
         folds = [f for f in (wf.get("folds") or []) if f.get("ic") is not None]
         if folds:
             pos = sum(1 for f in folds if f["ic"] > 0)
             parts.append(f"滚动折 {pos}/{len(folds)} 正")
+        if meta.get("industry_neutral"):
+            parts.append("行业+规模中性")
+        elif meta.get("neutralize"):
+            parts.append("规模中性")
+        if meta.get("market_regime") == "down":
+            parts.append("指数<MA20")
         if eq is not None:
             parts.append(f"等权基准 {eq:+.3f}")
         pf = wf.get("portfolio") or {}
-        if pf.get("n_dates"):
+        if pf.get("n_dates") and not meta.get("fallback"):
             parts.append(f"Top{pf['top_k']} {pf['cum']:+.1%} vs {pf['bench_cum']:+.1%}")
             if pf.get("sharpe") is not None:
                 parts.append(f"夏普 {pf['sharpe']:.2f}")
@@ -5215,6 +5404,141 @@ class StockMonitorApp:
             text.insert("end", line + "\n", tag)
         text.configure(state="disabled")
 
+    def _show_factor_logic(self):
+        """因子逻辑质检: 统计证据与金融先验是否一致, 冲突项单独列出。"""
+        if not self.factor_stats:
+            messagebox.showinfo("逻辑质检", "请先运行因子选股", parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.configure(bg=BG_ROOT)
+        win.title("因子逻辑质检")
+        win.geometry("980x600")
+        hdr = ttk.Frame(win, padding=(10, 8))
+        hdr.pack(fill="x")
+        n_ok = sum(1 for r in self.factor_stats if r.get("logic") == "一致")
+        n_bad = sum(1 for r in self.factor_stats if r.get("logic") == "冲突")
+        n_na = sum(1 for r in self.factor_stats if r.get("logic") == "无先验")
+        ttk.Label(hdr, text=f"逻辑一致 {n_ok} · 逻辑冲突 {n_bad} · 无先验 {n_na}",
+                  font=("Microsoft YaHei", 10, "bold")).pack(side="left")
+        txt_var = tk.StringVar(value="冲突 = 统计方向与金融先验相反（t<2.5 时直接剔除，t≥2.5 保留但降权）")
+        ttk.Label(hdr, textvariable=txt_var, foreground=FG_MUTED).pack(side="right")
+
+        tf = ttk.Frame(win, padding=(10, 2))
+        tf.pack(fill="both", expand=True)
+        cols = ("name", "cat", "ic", "t", "logic", "weight", "status", "thesis")
+        headers = ("因子", "类别", "平均IC", "t值", "逻辑", "权重", "状态", "金融逻辑")
+        widths = (136, 56, 66, 50, 58, 58, 150, 300)
+        tree = ttk.Treeview(tf, columns=cols, show="headings")
+        for c, h, w in zip(cols, headers, widths):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="w" if c in ("name", "cat", "logic", "status", "thesis") else "e")
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        tree.tag_configure("ok", foreground=COLOR_DOWN_DEFAULT)
+        tree.tag_configure("bad", foreground=COLOR_UP_DEFAULT)
+        tree.tag_configure("na", foreground=FG_MUTED)
+        order = {"冲突": 0, "一致": 1, "无先验": 2}
+        for r in sorted(self.factor_stats,
+                        key=lambda x: (order.get(x.get("logic"), 3),
+                                       -abs(x.get("weight") or 0))):
+            ic = r.get("mean_ic")
+            t = r.get("t")
+            logic = r.get("logic") or "无先验"
+            tree.insert("", "end", values=(
+                r.get("label"), r.get("category_label"),
+                "--" if ic is None else f"{ic:+.4f}",
+                "--" if t is None else f"{t:+.1f}",
+                logic, f"{(r.get('weight') or 0) * 100:+.1f}%",
+                r.get("status") or "", r.get("thesis") or "—",
+            ), tags=({"冲突": "bad", "一致": "ok"}.get(logic, "na"),))
+        ttk.Label(win, text="先验方向定义在 factor_engine.FACTOR_PRIOR，可自行调整；"
+                           "冲突且 t≥2.5 的因子会保留但权重×0.8",
+                  foreground=FG_MUTED, padding=(10, 4)).pack(fill="x")
+
+    def _export_llm_prompt(self):
+        """导出给大模型的因子研究提示词 + 当前统计摘要, 用作候选因子生成/质检。"""
+        if not self.factor_stats:
+            messagebox.showinfo("LLM提示词", "请先运行因子选股", parent=self.root)
+            return
+        meta = self.factor_meta or {}
+        wf = self.factor_wf or {}
+        lines = [
+            "你是 A 股量化研究员。下面是本地因子引擎的实际统计结果。",
+            "任务：",
+            "1) 判断入选因子的金融逻辑是否成立（不是只堆统计显著性）；",
+            "2) 指出哪些因子可能是数据噪声/巧合/重复暴露；",
+            "3) 给出 3-5 个有金融叙事支撑的新候选因子（写明公式、方向假设、"
+            "适用市场状态、失效风险）；",
+            "4) 对每个候选给出可验证的检验方式（RankIC/分层/样本外）。",
+            "",
+            f"市场: {meta.get('universe_label')}  样本: {meta.get('n_symbols')} 只 × "
+            f"{meta.get('n_dates')} 日  预测周期: {meta.get('horizon')} 日",
+            f"入选因子: {meta.get('selected')}  t门槛: {meta.get('t_gate')}  "
+            f"样本外IC: {(wf.get('oos') or {}).get('mean_ic')}  "
+            f"信号模式: {'全样本诊断' if meta.get('fallback') else '训练/测试切分'}",
+            "",
+            "== 入选因子 ==",
+        ]
+        rows = [r for r in self.factor_stats if (r.get("weight") or 0)]
+        for r in sorted(rows, key=lambda x: -abs(x.get("weight") or 0)):
+            lines.append(
+                f"- {r['label']}（{r['category_label']}）IC={r['mean_ic']:+.4f} "
+                f"t={r['t']:+.1f} 权重={r['weight'] * 100:+.1f}% "
+                f"逻辑={r.get('logic')} | {r.get('thesis') or ''}")
+        lines += ["", "== 被剔除但因逻辑冲突而值得复核 =="]
+        bad = [r for r in self.factor_stats
+               if r.get("logic") == "冲突" and not (r.get("weight") or 0)]
+        for r in bad[:15]:
+            lines.append(f"- {r['label']} IC={r['mean_ic']:+.4f} t={r['t']:+.1f} "
+                         f"状态={r.get('status')} | {r.get('thesis') or ''}")
+        if not bad:
+            lines.append("- 无")
+        lines += ["", "== 全部因子统计 ==",
+                  "因子,类别,平均IC,ICIR,t,覆盖率,近20日IC,逻辑,权重,状态"]
+        for r in self.factor_stats:
+            fmt = lambda v, d=4: "" if v is None else f"{v:+.{d}f}"
+            lines.append(",".join([
+                str(r.get("label")), str(r.get("category_label")),
+                fmt(r.get("mean_ic")), fmt(r.get("icir"), 2), fmt(r.get("t"), 2),
+                f"{(r.get('coverage') or 0) * 100:.0f}%", fmt(r.get("recent_ic")),
+                str(r.get("logic")), f"{(r.get('weight') or 0) * 100:+.1f}%",
+                str(r.get("status")),
+            ]))
+        text = "\n".join(lines)
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           f"llm_factor_prompt_{time.strftime('%Y%m%d_%H%M')}.txt")
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e), parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.configure(bg=BG_ROOT)
+        win.title("LLM 因子研究提示词")
+        win.geometry("820x620")
+        ttk.Label(win, text=f"已保存 → {out}（复制后可粘贴给任意大模型）",
+                  foreground=FG_MUTED, padding=(10, 6)).pack(fill="x")
+        tf = ttk.Frame(win, padding=(10, 0))
+        tf.pack(fill="both", expand=True)
+        box = tk.Text(tf, wrap="word", font=("Consolas", 9),
+                      background=BG_PANEL, foreground=FG_TEXT,
+                      insertbackground=FG_TEXT, relief="flat", padx=10, pady=8,
+                      selectbackground=ACCENT, selectforeground=BG_ROOT)
+        vsb = ttk.Scrollbar(tf, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=vsb.set)
+        box.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        box.insert("1.0", text)
+        btns = ttk.Frame(win, padding=(10, 6))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="复制全文", style="Accent.TButton",
+                   command=lambda: self._copy_text(text)).pack(side="left")
+        ttk.Label(btns, text="提示词只包含统计摘要，不含任何行情原始数据",
+                  foreground=FG_MUTED).pack(side="right")
+
     def _fmt_eval_pct(self, v):
         return "--" if v is None else f"{v:+.2%}"
 
@@ -5284,7 +5608,7 @@ class StockMonitorApp:
         key = {"name": "label", "category": "category_label", "mean_ic": "mean_ic",
                "icir": "icir", "t": "t", "coverage": "coverage",
                "recent_ic": "recent_ic", "win_rate": "win_rate",
-               "direction": "sign", "weight": "weight", "status": "status"}.get(col)
+               "direction": "sign", "logic": "logic", "weight": "weight", "status": "status"}.get(col)
         val = r.get(key)
         if col in ("mean_ic", "icir", "t", "coverage", "recent_ic",
                    "win_rate", "direction", "weight"):
@@ -5339,6 +5663,7 @@ class StockMonitorApp:
                 "--" if recent is None else f"{recent:+.4f}",
                 "--" if win is None else f"{win * 100:.0f}%",
                 "正向" if sign > 0 else ("反向" if sign < 0 else "—"),
+                r.get("logic") or "—",
                 f"{w * 100:+.1f}%",
                 r.get("status") or "",
             )
@@ -5447,7 +5772,8 @@ class StockMonitorApp:
                 return val >= 0 if ma_filter.startswith("站上MA") else val < 0
             rows = [r for r in rows if ma_ok(r)]
         cat_keys = (("mom", "momentum"), ("trend", "trend"), ("vol", "volatility"),
-                    ("liq", "liquidity"), ("pattern", "pattern"), ("market", "market"))
+                    ("liq", "liquidity"), ("pattern", "pattern"), ("market", "market"),
+                    ("ind", "indicator"))
 
         def cat_text(r, key):
             v = (r.get("cat_scores") or {}).get(key)
@@ -5497,7 +5823,7 @@ class StockMonitorApp:
             return
         headers = ["排名", "代码", "名称", "市场", "现价", "涨跌幅%", "因子得分",
                    "均线", "量/前2日", "次日建议", "模型证据", "动量", "趋势",
-                   "波动", "流动性", "形态", "市场分", "主要贡献", "行业",
+                   "波动", "流动性", "形态", "市场分", "指标分", "主要贡献", "行业",
                    "概念/板块", "数据日"]
         mkt_label = {"a": "A股", "etf": "ETF", "us": "美股", "crypto": "加密"}
         data = []
@@ -5511,6 +5837,7 @@ class StockMonitorApp:
                 r.get("advice"), r.get("evidence"),
                 cat.get("momentum"), cat.get("trend"), cat.get("volatility"),
                 cat.get("liquidity"), cat.get("pattern"), cat.get("market"),
+                cat.get("indicator"),
                 r.get("top"), r.get("industry"), r.get("concepts_text"),
                 r.get("asof"),
             ])
@@ -5540,6 +5867,464 @@ class StockMonitorApp:
         vals = self.factor_tree.item(row, "values")
         if len(vals) >= 2:
             self._show_context_menu(event, str(vals[1]))
+
+    # ================ 币安交易 ================
+    def _build_binance_tab(self):
+        top = FlowFrame(self.tab_binance, padding=(8, 6))
+        top.pack(fill="x")
+        add = top.add
+        add(ttk.Label(top, text="币安现货", font=("Microsoft YaHei", 10, "bold")))
+        add(ttk.Label(top, text="环境"))
+        self.bn_env_var = tk.StringVar(value="测试网")
+        add(ttk.Combobox(top, textvariable=self.bn_env_var, width=7,
+                         state="readonly", values=("测试网", "实盘")))
+        add(ttk.Label(top, text="API Key"))
+        self.bn_key_var = tk.StringVar()
+        add(ttk.Entry(top, textvariable=self.bn_key_var, width=24))
+        add(ttk.Label(top, text="Secret"))
+        self.bn_secret_var = tk.StringVar()
+        add(ttk.Entry(top, textvariable=self.bn_secret_var, width=24, show="*"))
+        self.bn_live_ok_var = tk.BooleanVar(value=False)
+        add(ttk.Checkbutton(top, text="我确认实盘风险",
+                            variable=self.bn_live_ok_var))
+        add(ttk.Button(top, text="连接", style="Accent.TButton",
+                       command=self._bn_connect))
+        add(ttk.Button(top, text="刷新账户", command=self._bn_refresh_account))
+        self.bn_live_var = tk.BooleanVar(value=False)
+        add(ttk.Checkbutton(top, text="实时(1秒)", variable=self.bn_live_var,
+                            command=self._bn_toggle_live))
+
+        row2 = FlowFrame(self.tab_binance, padding=(8, 0))
+        row2.pack(fill="x")
+        add2 = row2.add
+        add2(ttk.Label(row2, text="总金额(USDT)"))
+        self.bn_total_var = tk.StringVar(value="200")
+        add2(ttk.Entry(row2, textvariable=self.bn_total_var, width=8))
+        add2(ttk.Label(row2, text="单笔上限"))
+        self.bn_cap_var = tk.StringVar(value="200")
+        add2(ttk.Entry(row2, textvariable=self.bn_cap_var, width=8))
+        add2(ttk.Label(row2, text="最多笔数"))
+        self.bn_orders_var = tk.StringVar(value="3")
+        add2(ttk.Entry(row2, textvariable=self.bn_orders_var, width=5))
+        add2(ttk.Button(row2, text="从因子结果生成", command=self._bn_generate_plan))
+        add2(ttk.Button(row2, text="预检", command=self._bn_precheck))
+        add2(ttk.Button(row2, text="执行", style="Accent.TButton",
+                        command=self._bn_execute))
+        add2(ttk.Button(row2, text="撤销全部挂单", command=self._bn_cancel_all))
+
+        self.bn_status_var = tk.StringVar(
+            value="未连接。Key/Secret 可留空，自动读取环境变量 "
+                  "BINANCE_API_KEY / BINANCE_API_SECRET")
+        ttk.Label(self.tab_binance, textvariable=self.bn_status_var,
+                  foreground=FG_MUTED, padding=(8, 2)).pack(fill="x")
+        self.bn_asset_summary_var = tk.StringVar(value="资产：未连接")
+        ttk.Label(self.tab_binance, textvariable=self.bn_asset_summary_var,
+                  font=("Microsoft YaHei", 10, "bold"),
+                  padding=(8, 2)).pack(fill="x")
+
+        paned = ttk.Panedwindow(self.tab_binance, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=8, pady=(4, 6))
+        lf = ttk.LabelFrame(paned, text="交易计划（默认只预检，不真实下单）",
+                            padding=(4, 2))
+        bcols = ("symbol", "side", "quote", "price", "qty", "reason", "status")
+        bheaders = ("交易对", "方向", "金额USDT", "现价", "预估数量", "依据", "状态")
+        bwidths = (116, 54, 82, 100, 120, 200, 170)
+        self.bn_tree = ttk.Treeview(lf, columns=bcols, show="headings")
+        for c, h, w in zip(bcols, bheaders, bwidths):
+            self.bn_tree.heading(c, text=h)
+            self.bn_tree.column(c, width=w,
+                                anchor="e" if c in ("quote", "price", "qty") else "w")
+        bvsb = ttk.Scrollbar(lf, orient="vertical", command=self.bn_tree.yview)
+        self.bn_tree.configure(yscrollcommand=bvsb.set)
+        self.bn_tree.pack(side="left", fill="both", expand=True)
+        bvsb.pack(side="right", fill="y")
+        self.bn_tree.tag_configure("ok", foreground=COLOR_DOWN_DEFAULT)
+        self.bn_tree.tag_configure("bad", foreground=COLOR_UP_DEFAULT)
+        paned.add(lf, weight=3)
+
+        rf = ttk.LabelFrame(paned, text="资产 / P&L（市值按 USDT）", padding=(4, 2))
+        acols = ("asset", "qty", "price", "value", "pct24", "pnl24",
+                 "avg", "unreal", "pnl_pct")
+        aheaders = ("资产", "数量", "价格USDT", "市值USDT", "24h%",
+                    "24h盈亏", "均价", "未实现", "收益率")
+        awidths = (62, 112, 92, 96, 62, 86, 96, 86, 70)
+        self.bn_asset_tree = ttk.Treeview(rf, columns=acols, show="headings")
+        for c, h, w in zip(acols, aheaders, awidths):
+            self.bn_asset_tree.heading(c, text=h)
+            self.bn_asset_tree.column(c, width=w,
+                                      anchor="w" if c == "asset" else "e")
+        avsb = ttk.Scrollbar(rf, orient="vertical",
+                             command=self.bn_asset_tree.yview)
+        self.bn_asset_tree.configure(yscrollcommand=avsb.set)
+        self.bn_asset_tree.pack(side="left", fill="both", expand=True)
+        avsb.pack(side="right", fill="y")
+        self.bn_asset_tree.tag_configure("up", foreground=COLOR_UP_DEFAULT)
+        self.bn_asset_tree.tag_configure("down", foreground=COLOR_DOWN_DEFAULT)
+        self.bn_asset_tree.tag_configure("flat", foreground=FG_MUTED)
+        paned.add(rf, weight=2)
+
+        ttk.Label(self.tab_binance,
+                  text="安全默认：测试网 + 只预检；实盘需勾选确认。"
+                       "API 只开现货交易、关闭提现、绑定 IP。操作日志写入 binance.log",
+                  foreground=FG_MUTED, padding=(8, 2)).pack(fill="x")
+
+    def _bn_client_from_ui(self):
+        if binance_exec is None:
+            raise RuntimeError("未找到 executor.py（应与 stock_monitor.py 同目录）")
+        key = self.bn_key_var.get().strip()
+        sec = self.bn_secret_var.get().strip()
+        testnet = self.bn_env_var.get() != "实盘"
+        return binance_exec.BinanceClient(api_key=key or None,
+                                          api_secret=sec or None,
+                                          testnet=testnet)
+
+    def _bn_log(self, text):
+        """只写 binance.log，不在界面展示。"""
+        _BN_LOG.info("%s", text)
+
+    def _bn_run(self, fn):
+        if self._bn_busy:
+            return
+        self._bn_busy = True
+        self.bn_status_var.set("请求中…")
+
+        def work():
+            try:
+                fn()
+            except Exception as e:
+                self._bn_queue.put(("error", str(e)))
+            finally:
+                self._bn_queue.put(("done", ""))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _bn_pump(self):
+        try:
+            while True:
+                kind, payload = self._bn_queue.get_nowait()
+                if kind == "status":
+                    self.bn_status_var.set(payload)
+                elif kind == "log":
+                    self._bn_log(payload)
+                elif kind == "error":
+                    self._bn_log("错误: " + payload)
+                    self.bn_status_var.set("失败: " + payload[:90])
+                elif kind == "client":
+                    self.bn_client = payload
+                elif kind == "plan":
+                    self.bn_plan = payload
+                    self._bn_render_plan()
+                elif kind == "overview":
+                    self._bn_render_overview(payload)
+                elif kind == "overview_quiet":
+                    self._bn_render_overview(payload, log=False)
+                    self._bn_live_err = 0
+                elif kind == "live_error":
+                    self._bn_live_err += 1
+                    if self._bn_live_err == 1:
+                        self._bn_log("实时刷新失败: " + str(payload)[:120])
+                    if self._bn_live_err >= 3:
+                        self._bn_log("实时刷新连续失败，已自动停止")
+                        self._bn_live_stop()
+                elif kind == "account":
+                    self._bn_log(payload)
+                elif kind == "done":
+                    self._bn_busy = False
+        except queue.Empty:
+            pass
+        if not self._stop:
+            self.root.after(300, self._bn_pump)
+
+    def _bn_render_overview(self, data, log=True):
+        if not hasattr(self, "bn_asset_tree"):
+            return
+        self.bn_asset_tree.delete(*self.bn_asset_tree.get_children())
+
+        def num(v, nd=2, sign=False):
+            if v is None:
+                return "--"
+            return f"{v:+,.{nd}f}" if sign else f"{v:,.{nd}f}"
+
+        rows = data.get("rows") or []
+        for r in rows:
+            pct = r.get("pct24")
+            tag = "flat" if not pct else ("up" if pct > 0 else "down")
+            self.bn_asset_tree.insert("", "end", tags=(tag,), values=(
+                r.get("asset"), num(r.get("qty"), 8), num(r.get("price"), 6),
+                num(r.get("value")), "--" if pct is None else f"{pct:+.2f}%",
+                num(r.get("pnl24"), 2, True), num(r.get("avg_cost"), 6),
+                num(r.get("unrealized"), 2, True),
+                "--" if r.get("pnl_pct") is None else f"{r['pnl_pct']:+.2f}%",
+            ))
+        total = data.get("total") or 0.0
+        self.bn_asset_summary_var.set(
+            f"总资产 {total:,.2f} USDT · 24h盈亏 {data.get('pnl24', 0):+,.2f} · "
+            f"未实现 {data.get('unrealized', 0):+,.2f} · "
+            f"已实现 {data.get('realized', 0):+,.2f} · 持仓 {len(rows)} 币种")
+        if log:
+            self._bn_log(f"资产刷新: 总市值 {total:,.2f} USDT, 24h "
+                         f"{data.get('pnl24', 0):+,.2f} USDT")
+
+    def _bn_render_plan(self):
+        if not hasattr(self, "bn_tree"):
+            return
+        self.bn_tree.delete(*self.bn_tree.get_children())
+        for it in self.bn_plan:
+            tag = ""
+            if "失败" in (it.status or "") or "不可" in (it.status or ""):
+                tag = "bad"
+            elif it.status in ("可执行", "预检通过", "已提交"):
+                tag = "ok"
+            self.bn_tree.insert("", "end", values=(
+                it.symbol, it.side, f"{it.quote:.2f}",
+                "--" if not it.price else f"{it.price:.8g}",
+                "--" if not it.qty else f"{it.qty:.8g}",
+                it.reason, it.status), tags=(tag,) if tag else ())
+
+    def _bn_connect(self):
+        try:
+            c0 = self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            c.ping()
+            c.sync_time()
+            self._bn_queue.put(("client", c))
+            lines = [f"网络: {'测试网' if c.testnet else '生产网'}"]
+            if c.can_sign:
+                acct = c.account()
+                lines.append(f"账户类型: {acct.get('accountType')}")
+                lines.append(f"可交易: {acct.get('canTrade')} · "
+                             f"可提现: {acct.get('canWithdraw')}")
+                if acct.get("canWithdraw"):
+                    lines.append("⚠ API 允许提现，建议立即关闭提现权限")
+                try:
+                    usdt = next((b["free"] for b in c.balances()
+                                 if b["asset"] == "USDT"), 0.0)
+                    lines.append(f"USDT 可用: {usdt:.2f}")
+                except Exception:
+                    pass
+                try:
+                    ov = c.account_overview()
+                    self._bn_queue.put(("overview", ov))
+                    lines.append(f"总资产: {ov.get('total', 0):,.2f} USDT")
+                except Exception as e:
+                    lines.append(f"资产读取失败: {e}")
+                self._bn_queue.put(("account", "\n".join(lines)))
+            else:
+                lines.append("未配置 Key：可生成计划/本地校验，不能测试下单")
+                self._bn_queue.put(("account", "\n".join(lines)))
+            self._bn_queue.put(("status",
+                                "已连接 " + ("测试网" if c.testnet else "实盘")))
+        self._bn_run(fn)
+
+    def _bn_refresh_account(self):
+        try:
+            c0 = self.bn_client or self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            if not c.can_sign:
+                self._bn_queue.put(("account", "未配置 Key，无法读取账户"))
+                return
+            c.sync_time()
+            ov = c.account_overview(refresh_cost=True)
+            self._bn_queue.put(("overview", ov))
+            self._bn_queue.put(("client", c))
+            self._bn_queue.put(("status", "资产已刷新"))
+        self._bn_run(fn)
+
+    # ---- 1 秒实时刷新（只读：余额 + 24h 行情，成本按 30 秒重算）----
+    def _bn_toggle_live(self):
+        if self.bn_live_var.get():
+            self._bn_live_start()
+        else:
+            self._bn_live_stop()
+
+    def _bn_live_start(self):
+        if self._bn_live_job:
+            return
+        if not self.bn_client or not self.bn_client.can_sign:
+            self.bn_live_var.set(False)
+            self._bn_log("实时刷新需要先连接账户（配置 API Key）")
+            return
+        self._bn_live_err = 0
+        self._bn_log("实时刷新开启：每 1 秒更新余额与价格")
+        self._bn_live_tick()
+
+    def _bn_live_stop(self):
+        if self._bn_live_job:
+            try:
+                self.root.after_cancel(self._bn_live_job)
+            except Exception:
+                pass
+            self._bn_live_job = None
+        self.bn_live_var.set(False)
+        self._bn_live_busy = False
+
+    def _bn_live_tick(self):
+        self._bn_live_job = None
+        if not self.bn_live_var.get():
+            return
+        if self._bn_live_busy:
+            self._bn_live_job = self.root.after(1000, self._bn_live_tick)
+            return
+        c = self.bn_client
+        if not c or not c.can_sign:
+            self._bn_live_stop()
+            return
+        self._bn_live_busy = True
+
+        def work():
+            try:
+                ov = c.account_overview(refresh_cost=None, cost_ttl=30.0)
+                self._bn_queue.put(("overview_quiet", ov))
+            except Exception as e:
+                self._bn_queue.put(("live_error", str(e)))
+            finally:
+                self._bn_live_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+        self._bn_live_job = self.root.after(1000, self._bn_live_tick)
+
+    def _bn_generate_plan(self):
+        rows = self.factor_rows
+        if not rows:
+            messagebox.showinfo("币安", "请先在「因子选股」里运行一次", parent=self.root)
+            return
+        try:
+            total = float(self.bn_total_var.get())
+            cap = float(self.bn_cap_var.get())
+            orders = max(1, int(self.bn_orders_var.get()))
+        except ValueError:
+            messagebox.showwarning("参数错误", "总金额/单笔上限/最多笔数需为数字",
+                                   parent=self.root)
+            return
+
+        try:
+            c0 = self.bn_client or self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            plan = binance_exec.build_plan(c, rows, total, orders,
+                                           max_order_quote=cap)
+            self._bn_queue.put(("client", c))
+            self._bn_queue.put(("plan", plan))
+            self._bn_queue.put(("status",
+                                f"已生成 {len(plan)} 笔计划，下一步点「预检」"))
+        self._bn_run(fn)
+
+    def _bn_precheck(self):
+        if not self.bn_plan:
+            messagebox.showinfo("币安", "请先生成交易计划", parent=self.root)
+            return
+
+        try:
+            c0 = self.bn_client or self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            issues = binance_exec.validate_plan(c, self.bn_plan)
+            self._bn_queue.put(("client", c))
+            self._bn_queue.put(("plan", self.bn_plan))
+            if c.can_sign:
+                for it in self.bn_plan:
+                    try:
+                        c.test_order(symbol=it.symbol, side=it.side,
+                                     quote_qty=it.quote, order_type="MARKET")
+                        it.status = "预检通过"
+                    except Exception as e:
+                        it.status = f"预检失败: {e}"
+            self._bn_queue.put(("plan", self.bn_plan))
+            for msg in issues:
+                self._bn_queue.put(("log", "预检: " + msg))
+            if not c.can_sign:
+                self._bn_queue.put(("status", "本地校验完成（未配置 Key，未发送测试单）"))
+                return
+            bad = [x for x in self.bn_plan if x.status.startswith("预检失败")]
+            self._bn_queue.put(("status",
+                                "预检完成，全部通过" if not bad
+                                else f"预检完成，{len(bad)} 笔失败"))
+        self._bn_run(fn)
+
+    def _bn_execute(self):
+        if not self.bn_plan:
+            messagebox.showinfo("币安", "请先生成交易计划", parent=self.root)
+            return
+        live = self.bn_env_var.get() == "实盘"
+        if live and not self.bn_live_ok_var.get():
+            messagebox.showwarning("实盘未确认",
+                                   "实盘下单需勾选「我确认实盘风险」", parent=self.root)
+            return
+        total = sum(x.quote for x in self.bn_plan)
+        msg = (f"实盘真实下单：{len(self.bn_plan)} 笔，总额约 {total:.2f} USDT。\n"
+               "请再次确认这是你想要的？" if live else
+               f"将向测试网发送 {len(self.bn_plan)} 笔测试单（不会真实成交）。")
+        if not messagebox.askyesno("确认执行", msg, parent=self.root):
+            return
+
+        try:
+            c0 = self.bn_client or self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            if not c.can_sign:
+                self._bn_queue.put(("status", "未配置 API Key，无法执行"))
+                return
+            binance_exec.validate_plan(c, self.bn_plan, live=live)
+            if any(x.status != "可执行" for x in self.bn_plan):
+                self._bn_queue.put(("plan", self.bn_plan))
+                self._bn_queue.put(("status", "有不可执行项，已停止"))
+                return
+            results = binance_exec.execute_plan(c, self.bn_plan,
+                                                live=live, allow_live=live)
+            c.invalidate_cost_cache()
+            self._bn_queue.put(("plan", self.bn_plan))
+            ok = sum(1 for r in results if r.get("ok"))
+            self._bn_queue.put(("status",
+                                f"{'实盘' if live else '测试单'}完成: "
+                                f"{ok}/{len(results)} 笔成功"))
+        self._bn_run(fn)
+
+    def _bn_cancel_all(self):
+        if not messagebox.askyesno("撤销挂单",
+                                   "撤销当前账户所有现货挂单？", parent=self.root):
+            return
+
+        try:
+            c0 = self.bn_client or self._bn_client_from_ui()
+        except Exception as e:
+            messagebox.showerror("币安", str(e), parent=self.root)
+            return
+
+        def fn():
+            c = c0
+            orders = c.open_orders()
+            syms = sorted({o.get("symbol") for o in orders if o.get("symbol")})
+            done = 0
+            for sym in syms:
+                try:
+                    c.cancel_open_orders(sym)
+                    done += 1
+                except Exception as e:
+                    self._bn_queue.put(("log", f"撤销 {sym} 失败: {e}"))
+            self._bn_queue.put(("status", f"已撤销 {done}/{len(syms)} 个交易对的挂单"))
+        self._bn_run(fn)
 
     # ================ 7x24快讯 ================
     def _build_feed_tab(self):

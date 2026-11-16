@@ -80,6 +80,85 @@ EM_KLINE_URL = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?"
                 "secid={secid}&klt=101&fqt=1&lmt={n}&end=20500101"
                 "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56")
 EM_US_INDEX_SECIDS = ("100.SPX", "100.DJIA", "100.NDX")
+# A股列表: 成交额排序, 带行业与总/流通市值(用于行业+规模中性化)
+EM_A_LIST_URL = ("https://{host}/api/qt/clist/get?"
+                 "pn={page}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6"
+                 "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+                 "&fields=f12,f13,f14,f20,f21,f100")
+EM_A_LIST_HOSTS = ("push2.eastmoney.com", "82.push2.eastmoney.com",
+                   "push2his.eastmoney.com")
+
+
+def _load_style_cache():
+    try:
+        with open(STYLE_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if time.time() - float(data.get("_ts") or 0) < 7 * 86400:
+            return data.get("map") or {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_style_cache(mapping):
+    try:
+        tmp = STYLE_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"_ts": time.time(), "map": mapping}, f, ensure_ascii=False)
+        os.replace(tmp, STYLE_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def fetch_a_style_map(limit=300):
+    """A股 代码 -> {industry, cap}; 用于横截面行业/规模中性化。"""
+    if not _src_ok("emlist"):
+        return _load_style_cache()
+    out = {}
+    pages = max(1, (limit + 99) // 100)
+    for page in range(1, pages + 1):
+        rows = []
+        for host in EM_A_LIST_HOSTS:
+            for attempt in range(2):
+                try:
+                    raw = _http(EM_A_LIST_URL.format(host=host, page=page),
+                                UA, timeout=12)
+                    rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+                            .get("diff") or [])
+                except Exception:
+                    rows = []
+                if rows:
+                    break
+                time.sleep(0.2)
+            if rows:
+                break
+        if not rows:
+            break
+        for r in rows:
+            code = str(r.get("f12") or "").strip()
+            if not code:
+                continue
+            if int(r.get("f13") or 0) == 1:
+                sym = "sh" + code
+            elif code.startswith(("4", "8", "9")):
+                sym = "bj" + code
+            else:
+                sym = "sz" + code
+            ind = r.get("f100")
+            cap = _to_float(r.get("f21")) or _to_float(r.get("f20"))
+            out[sym] = {"industry": ind if ind not in (None, "-") else None,
+                        "cap": cap}
+        if len(out) >= limit:
+            break
+    with _SRC_LOCK:
+        _SRC_STATE["emlist"] = ([0, 0.0] if out
+                                else [2, time.time() + _SRC_TTL])
+    if not out:
+        return _load_style_cache()
+    cached = _load_style_cache()
+    cached.update(out)
+    _save_style_cache(cached)
+    return cached
 US_FALLBACK = [
     "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "AVGO", "AMD",
     "NFLX", "JPM", "V", "MA", "COST", "HD", "UNH", "XOM", "JNJ", "WMT", "PG",
@@ -95,6 +174,10 @@ SINA_KLINE_URL = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.
                   "CN_MarketData.getKLineData?symbol={sym}&scale=240&ma=no&datalen={n}")
 INDEX_SYMBOL = "sh000300"
 CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "factor_cache.json")
+INDUSTRY_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "industry_cache.json")
+STYLE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "style_cache.json")
 CACHE_VERSION = 1
 CACHE_TTL = 1800.0
 MISS_TTL = 600.0
@@ -114,6 +197,7 @@ CATEGORIES = (
     ("liquidity", "流动性"),
     ("pattern", "形态"),
     ("market", "市场"),
+    ("indicator", "技术指标"),
 )
 CATEGORY_LABEL = dict(CATEGORIES)
 
@@ -161,8 +245,99 @@ FACTOR_DEFS = {
     "beta_60": ("60日Beta", "market", "cov(r, index)/var(index)"),
     "corr_60": ("60日指数相关", "market", "corr(r, index)"),
     "resid_mom_20": ("20日残差动量", "market", "ret20 - beta*index_ret20"),
+    # ---- 技术指标(含金叉/死叉等信号) ----
+    "macd_dif": ("MACD DIF", "indicator", "DIF/close"),
+    "macd_hist_chg": ("MACD柱变化", "indicator", "当日柱体变化/close"),
+    "macd_state": ("MACD多空", "indicator", "DIF>DEA ? +1 : -1"),
+    "macd_fresh": ("MACD信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
+    "kdj_k": ("KDJ-K", "indicator", "(K-50)/50"),
+    "kdj_d": ("KDJ-D", "indicator", "(D-50)/50"),
+    "kdj_j": ("KDJ-J", "indicator", "(J-50)/50"),
+    "kdj_state": ("KDJ多空", "indicator", "K>D ? +1 : -1"),
+    "kdj_fresh": ("KDJ信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
+    "boll_pos": ("布林带位置", "indicator", "(C-mid)/(上轨-下轨)"),
+    "boll_break": ("布林突破", "indicator", "上轨 +1 / 下轨 -1 / 其余 0"),
+    "wr_14": ("威廉%R14", "indicator", "(50-WR)/50"),
+    "cci_20": ("CCI20", "indicator", "CCI/100"),
+    "adx_14": ("ADX14", "indicator", "ADX/100"),
+    "di_diff_14": ("DI差14", "indicator", "(+DI - -DI)/100"),
+    "trix_12": ("TRIX12", "indicator", "三重EMA变化率×100"),
+    "psy_12": ("心理线PSY12", "indicator", "12日上涨占比-0.5"),
+    "bias_6": ("乖离率BIAS6", "indicator", "C/MA6-1"),
+    "rsi_6": ("RSI6", "indicator", "(RSI6-50)/50"),
+    "ma_cross_5_20": ("MA5/MA20", "indicator", "MA5/MA20-1"),
+    "ma_cross_10_60": ("MA10/MA60", "indicator", "MA10/MA60-1"),
+    "ma_state_5_20": ("均线多空", "indicator", "MA5>MA20 ? +1 : -1"),
+    "ma_fresh": ("均线信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
+    "vol_ma_cross": ("量均线5/20", "indicator", "MA5(V)/MA20(V)-1"),
+    "vol_fresh": ("量能信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
 }
 FACTOR_KEYS = tuple(FACTOR_DEFS)
+
+# 因子金融逻辑先验: key -> (预期方向, 一句话逻辑)
+# 方向只作为"质检/降权"参考, 统计证据足够强时仍可保留(标注逻辑冲突)
+_CATEGORY_PRIOR = {
+    "momentum": (1, "动量效应：近期相对强势倾向延续"),
+    "trend": (1, "趋势跟随：价格相对均线走强视为趋势延续"),
+    "volatility": (-1, "低波动异象：波动越低，风险调整后收益更稳"),
+    "liquidity": (0, "量能/流动性：方向依赖市场环境，不设先验"),
+    "pattern": (1, "形态强度：收盘位置高、上涨天数多代表承接强"),
+    "market": (0, "市场暴露：Beta/相关性方向随行情切换"),
+    "indicator": (0, "技术指标：交叉/超买超卖方向随周期变化"),
+}
+FACTOR_PRIOR = {k: _CATEGORY_PRIOR.get(v[1], (0, ""))
+                for k, v in FACTOR_DEFS.items()}
+FACTOR_PRIOR.update({
+    "rsi_14": (0, "RSI：强动量与超买回落相互抵消，不设先验"),
+    "mfi_14": (0, "资金流指标：方向依赖周期，不设先验"),
+    "skew_20": (-1, "彩票偏好：高偏度股票未来收益偏低"),
+    "kurt_20": (0, "峰度：极端波动方向不稳定"),
+    "upper_shadow_20": (-1, "上影线长代表上方抛压"),
+    "lower_shadow_20": (1, "下影线长代表下方承接"),
+    "gap_20": (0, "跳空：方向依赖消息与情绪"),
+    "beta_60": (-1, "低Beta异象：高Beta在弱市回撤更大"),
+    "corr_60": (0, "指数相关性：无稳定方向"),
+    "resid_mom_20": (1, "残差动量：剔除市场后的个股动量"),
+    "amihud_20": (0, "非流动性：短期方向不稳定"),
+    "volratio_5": (1, "放量代表资金关注度提升"),
+    "vol_trend_20": (1, "量能趋势上行代表资金持续流入"),
+    "vol_cv_20": (0, "量能波动：方向不稳定"),
+    "obv_slope_20": (1, "OBV上行代表量价配合"),
+    "macd_dif": (1, "MACD在零轴上方代表中期趋势偏多"),
+    "macd_hist_chg": (1, "柱体扩张代表动能增强"),
+    "macd_state": (1, "DIF在DEA上方为多头结构"),
+    "macd_fresh": (1, "刚发生金叉的趋势更新鲜"),
+    "kdj_state": (1, "K在D上方为短线多头"),
+    "kdj_fresh": (1, "刚金叉的短线动能更强"),
+    "boll_break": (1, "突破上轨代表强势"),
+    "boll_pos": (0, "布林位置：强势与超买相互抵消"),
+    "ma_state_5_20": (1, "短均线在长均线上方为多头排列"),
+    "ma_fresh": (1, "刚金叉的均线信号更新鲜"),
+    "ma_cross_5_20": (1, "短均线相对长均线走强"),
+    "ma_cross_10_60": (1, "中期均线相对长期走强"),
+    "vol_fresh": (1, "量能刚金叉代表资金短期回流"),
+    "vol_ma_cross": (1, "短期量能高于中期量能"),
+    "bias_6": (-1, "乖离率过高代表短期超买，易回落"),
+    "trix_12": (1, "平滑趋势上行"),
+    "adx_14": (0, "趋势强度：不区分方向"),
+    "di_diff_14": (1, "+DI高于-DI代表多头占优"),
+    "psy_12": (0, "心理线：情绪方向不稳定"),
+    "cci_20": (0, "CCI：强势与超买相互抵消"),
+    "wr_14": (0, "威廉指标：超买超卖方向依赖周期"),
+    "close_pos_5": (1, "收盘靠近当日高点代表尾盘强势"),
+    "close_pos_20": (1, "20日收盘位置高代表承接强"),
+    "pos_day_ratio_20": (1, "上涨天数多代表趋势延续"),
+})
+
+
+def _logic_status(key, st):
+    prior, _thesis = FACTOR_PRIOR.get(key, (0, ""))
+    ic = st.get("ew_mean_ic")
+    if ic is None:
+        ic = st.get("mean_ic")
+    if not prior or ic is None:
+        return "无先验"
+    return "一致" if (ic > 0) == (prior > 0) else "冲突"
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +570,8 @@ def fetch_sina_universe(limit=300, exclude_st=True, node="hs_a", market="a"):
                 "low": _to_float(r.get("low")),
                 "open": _to_float(r.get("open")),
                 "volume": _to_float(r.get("volume")),
+                "mktcap": _to_float(r.get("mktcap")),
+                "float_cap": _to_float(r.get("nmc")),
                 "market": market,
             })
             if len(out) >= limit:
@@ -582,7 +759,7 @@ def _us_money(v):
 
 # 海外源熔断: Yahoo/Nasdaq 连续失败后暂停 10 分钟, 避免每次运行都等超时
 _SRC_LOCK = threading.Lock()
-_SRC_STATE = {"yahoo": [0, 0.0], "nasdaq": [0, 0.0]}
+_SRC_STATE = {"yahoo": [0, 0.0], "nasdaq": [0, 0.0], "emlist": [0, 0.0]}
 _SRC_TTL = 600.0
 
 
@@ -1156,6 +1333,15 @@ def _entry_gap(bars_by_date, dates, di, entry_lag=1):
     return o / c - 1.0
 
 
+def _index_regime(index_bars, n=20):
+    """指数是否站上 MA20(用于买入标注的市场环境过滤)。"""
+    closes = [b[2] for b in index_bars if b and b[2] is not None]
+    if len(closes) <= n:
+        return None
+    ma = sum(closes[-n:]) / float(n)
+    return closes[-1] >= ma
+
+
 def _indicators(bars):
     n = len(bars)
     d = [b[0] for b in bars]
@@ -1306,6 +1492,154 @@ def _roll_mean(xs, k):
     return [None if s is None else s[1] for s in stats]
 
 
+def _ema_series(xs, n):
+    out = [None] * len(xs)
+    a = 2.0 / (n + 1.0)
+    prev = None
+    for i, x in enumerate(xs):
+        if x is None:
+            continue
+        prev = x if prev is None else prev + a * (x - prev)
+        out[i] = prev
+    return out
+
+
+def _rsi_series(c, n):
+    out = [None] * len(c)
+    ag = al = None
+    for i in range(1, len(c)):
+        ch = c[i] - c[i - 1]
+        g, l_ = max(ch, 0.0), max(-ch, 0.0)
+        if ag is None:
+            ag, al = g, l_
+        else:
+            ag = (ag * (n - 1) + g) / n
+            al = (al * (n - 1) + l_) / n
+        if i >= n:
+            if al == 0 and ag == 0:
+                out[i] = 50.0
+            elif al == 0:
+                out[i] = 100.0
+            else:
+                out[i] = 100.0 - 100.0 / (1.0 + ag / al)
+    return out
+
+
+def _kdj_series(h, l, c, n=9, m1=3, m2=3):
+    ln = len(c)
+    k = [None] * ln
+    d = [None] * ln
+    j = [None] * ln
+    pk = pd = 50.0
+    for i in range(n - 1, ln):
+        hh, ll = max(h[i - n + 1:i + 1]), min(l[i - n + 1:i + 1])
+        rsv = 50.0 if hh <= ll else (c[i] - ll) / (hh - ll) * 100.0
+        pk = (m1 - 1) * pk / m1 + rsv / m1
+        pd = (m2 - 1) * pd / m2 + pk / m2
+        k[i], d[i], j[i] = pk, pd, 3.0 * pk - 2.0 * pd
+    return k, d, j
+
+
+def _boll_series(c, n=20, mult=2.0):
+    st = _roll_mean_std(c, n)
+    mid = [None] * len(c)
+    up = [None] * len(c)
+    low = [None] * len(c)
+    for i, s in enumerate(st):
+        if s and s[2] is not None:
+            mid[i] = s[1]
+            up[i] = s[1] + mult * s[2]
+            low[i] = s[1] - mult * s[2]
+    return mid, up, low
+
+
+def _wr_series(h, l, c, n=14):
+    out = [None] * len(c)
+    for i in range(n - 1, len(c)):
+        hh, ll = max(h[i - n + 1:i + 1]), min(l[i - n + 1:i + 1])
+        out[i] = None if hh <= ll else (hh - c[i]) / (hh - ll) * 100.0
+    return out
+
+
+def _cci_series(h, l, c, n=20):
+    ln = len(c)
+    tp = [(h[i] + l[i] + c[i]) / 3.0 for i in range(ln)]
+    ma = _roll_mean(tp, n)
+    out = [None] * ln
+    for i in range(n - 1, ln):
+        if ma[i] is None:
+            continue
+        md = sum(abs(tp[j] - ma[i]) for j in range(i - n + 1, i + 1)) / n
+        out[i] = None if md <= 0 else (tp[i] - ma[i]) / (0.015 * md)
+    return out
+
+
+def _adx_series(h, l, c, n=14):
+    ln = len(c)
+    tr = [0.0] * ln
+    pdm = [0.0] * ln
+    ndm = [0.0] * ln
+    for i in range(1, ln):
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm[i] = up if up > dn and up > 0 else 0.0
+        ndm[i] = dn if dn > up and dn > 0 else 0.0
+    if ln <= n:
+        return [None] * ln, [None] * ln, [None] * ln
+    atr = [0.0] * ln
+    sp = [0.0] * ln
+    sn = [0.0] * ln
+    atr[n] = sum(tr[1:n + 1])
+    sp[n] = sum(pdm[1:n + 1])
+    sn[n] = sum(ndm[1:n + 1])
+    for i in range(n + 1, ln):
+        atr[i] = atr[i - 1] - atr[i - 1] / n + tr[i]
+        sp[i] = sp[i - 1] - sp[i - 1] / n + pdm[i]
+        sn[i] = sn[i - 1] - sn[i - 1] / n + ndm[i]
+    pdi = [None] * ln
+    ndi = [None] * ln
+    dx = [None] * ln
+    for i in range(n, ln):
+        if atr[i] > 0:
+            pdi[i] = 100.0 * sp[i] / atr[i]
+            ndi[i] = 100.0 * sn[i] / atr[i]
+            s = pdi[i] + ndi[i]
+            dx[i] = 0.0 if s <= 0 else 100.0 * abs(pdi[i] - ndi[i]) / s
+    adx = _roll_mean(dx, n)
+    return pdi, ndi, adx
+
+
+def _trix_series(c, n=12):
+    e1 = _ema_series(c, n)
+    e2 = _ema_series(e1, n)
+    e3 = _ema_series(e2, n)
+    out = [None] * len(c)
+    for i in range(1, len(c)):
+        if e3[i] is not None and e3[i - 1] and e3[i - 1] > 0:
+            out[i] = e3[i] / e3[i - 1] - 1.0
+    return out
+
+
+def _cross_fresh(diff, max_age=20):
+    """交叉信号新鲜度: 方向 × max(0, 1-距上次交叉天数/20)。
+    比"当日金叉/死叉"的 0/±1 事件因子更连续、噪声更低。"""
+    out = [None] * len(diff)
+    state = None
+    age = 0
+    for i, x in enumerate(diff):
+        if x is None:
+            continue
+        s = 1 if x > 0 else (-1 if x < 0 else 0)
+        if s == 0:
+            continue
+        if state is None or s != state:
+            state, age = s, 1
+        else:
+            age += 1
+        out[i] = state * max(0.0, 1.0 - min(age, max_age) / float(max_age))
+    return out
+
+
 def _roll_skew_kurt(xs, k):
     """滑窗偏度/超额峰度(总体矩), O(n)。"""
     n = len(xs)
@@ -1440,6 +1774,29 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date):
     sk_ = _roll_skew_kurt(logr, 20)
     beta_ = _roll_beta(r, ideal, 60)
     corr_ = _roll_corr(r, ideal, 60)
+    # 技术指标序列(MACD/KDJ/BOLL/WR/CCI/ADX/TRIX/PSY 等)
+    rsi6_ = _rsi_series(c, 6)
+    k_, d_, j_ = _kdj_series(h, l, c, 9)
+    bmid_, bup_, blow_ = _boll_series(c, 20)
+    wr_ = _wr_series(h, l, c, 14)
+    cci_ = _cci_series(h, l, c, 20)
+    pdi_, ndi_, adx_ = _adx_series(h, l, c, 14)
+    trix_ = _trix_series(c, 12)
+    psy_ = _roll_mean([1.0 if (r[j] or 0.0) > 0 else 0.0 for j in range(n)], 12)
+    vma5_ = _roll_mean(v, 5)
+    vma20_ = _roll_mean(v, 20)
+    ma5_ = [x[1] if x else None for x in ret_[5]]
+    ma10_ = [x[1] if x else None for x in ret_[10]]
+    ma20_ = [x[1] if x else None for x in ret_[20]]
+    ma60_ = [x[1] if x else None for x in ret_[60]]
+    macd_fresh_ = _cross_fresh([None if macd[i] is None or signal[i] is None
+                                else macd[i] - signal[i] for i in range(n)])
+    kdj_fresh_ = _cross_fresh([None if k_[i] is None or d_[i] is None
+                               else k_[i] - d_[i] for i in range(n)])
+    ma_fresh_ = _cross_fresh([None if ma5_[i] is None or ma20_[i] is None
+                              else ma5_[i] - ma20_[i] for i in range(n)])
+    vol_fresh_ = _cross_fresh([None if vma5_[i] is None or vma20_[i] is None
+                               else vma5_[i] - vma20_[i] for i in range(n)])
     out = {}
 
     for i in range(60, n):
@@ -1511,6 +1868,55 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date):
             if idx20 is not None:
                 f["resid_mom_20"] = (base / c[i - 20] - 1.0) - beta * idx20
 
+        # 技术指标(含金叉/死叉信号)
+        if macd[i] is not None and signal[i] is not None:
+            hist = macd[i] - signal[i]
+            f["macd_dif"] = macd[i] / base
+            f["macd_state"] = 1.0 if hist > 0 else -1.0
+            if macd_fresh_[i] is not None:
+                f["macd_fresh"] = macd_fresh_[i]
+            if i > 0 and macd[i - 1] is not None and signal[i - 1] is not None:
+                f["macd_hist_chg"] = (hist - (macd[i - 1] - signal[i - 1])) / base
+        if k_[i] is not None and d_[i] is not None and j_[i] is not None:
+            f["kdj_k"] = (k_[i] - 50.0) / 50.0
+            f["kdj_d"] = (d_[i] - 50.0) / 50.0
+            f["kdj_j"] = (j_[i] - 50.0) / 50.0
+            f["kdj_state"] = 1.0 if k_[i] > d_[i] else -1.0
+            if kdj_fresh_[i] is not None:
+                f["kdj_fresh"] = kdj_fresh_[i]
+        if (bmid_[i] is not None and bup_[i] is not None
+                and blow_[i] is not None and bup_[i] > blow_[i]):
+            f["boll_pos"] = (base - bmid_[i]) / (bup_[i] - blow_[i])
+            f["boll_break"] = (1.0 if base > bup_[i]
+                               else (-1.0 if base < blow_[i] else 0.0))
+        if wr_[i] is not None:
+            f["wr_14"] = (50.0 - wr_[i]) / 50.0
+        if cci_[i] is not None:
+            f["cci_20"] = cci_[i] / 100.0
+        if adx_[i] is not None:
+            f["adx_14"] = adx_[i] / 100.0
+        if pdi_[i] is not None and ndi_[i] is not None:
+            f["di_diff_14"] = (pdi_[i] - ndi_[i]) / 100.0
+        if trix_[i] is not None:
+            f["trix_12"] = trix_[i] * 100.0
+        if psy_[i] is not None:
+            f["psy_12"] = psy_[i] - 0.5
+        if rsi6_[i] is not None:
+            f["rsi_6"] = (rsi6_[i] - 50.0) / 50.0
+        m5, m10, m20, m60 = ma5_[i], ma10_[i], ma20_[i], ma60_[i]
+        if m5 and m20:
+            f["ma_cross_5_20"] = m5 / m20 - 1.0
+            f["ma_state_5_20"] = 1.0 if m5 > m20 else -1.0
+            if ma_fresh_[i] is not None:
+                f["ma_fresh"] = ma_fresh_[i]
+        if m10 and m60:
+            f["ma_cross_10_60"] = m10 / m60 - 1.0
+        f["bias_6"] = base / (sum(c[i - 5:i + 1]) / 6.0) - 1.0
+        if vma5_[i] and vma20_[i]:
+            f["vol_ma_cross"] = vma5_[i] / vma20_[i] - 1.0
+            if vol_fresh_[i] is not None:
+                f["vol_fresh"] = vol_fresh_[i]
+
         out[d[i]] = {k: v for k, v in f.items()
                      if v is not None and math.isfinite(v)}
     return out
@@ -1531,22 +1937,29 @@ def _index_maps(index_bars):
 
 class Panel:
     __slots__ = ("dates", "symbols", "values", "forward", "volumes", "gaps",
+                 "sizes", "industries", "neutralize", "use_industry",
                  "ranks", "fwd_rank")
 
-    def __init__(self, dates, symbols, values, forward, volumes, gaps=None):
+    def __init__(self, dates, symbols, values, forward, volumes, gaps=None,
+                 sizes=None, industries=None):
         self.dates = dates
         self.symbols = symbols
         self.values = values
         self.forward = forward
         self.volumes = volumes
         self.gaps = gaps
+        self.sizes = sizes
+        self.industries = industries
+        self.neutralize = False
+        self.use_industry = False
         self.ranks = None
         self.fwd_rank = None
 
 
 def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
                 entry_lag=1, return_mode="open_to_close",
-                progress_cb=None, cancel_event=None):
+                progress_cb=None, cancel_event=None, size_map=None,
+                industry_map=None):
     index_ret, index_ret20 = _index_maps(index_bars)
     if index_bars:
         all_dates = sorted({b[0] for b in index_bars})
@@ -1561,12 +1974,15 @@ def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
     forward = array("d", [NAN]) * (D * S)
     volumes = array("d", [NAN]) * (D * S)
     gaps = array("d", [NAN]) * (D * S)
+    sizes = array("d", [NAN]) * (D * S) if size_map else None
 
     for si, sym in enumerate(symbols):
         _check(cancel_event)
         bars = bars_by_symbol[sym]
         series = compute_symbol_factors(bars, index_ret, index_ret20)
         by_date = {b[0]: b for b in bars}
+        base_cap = (size_map or {}).get(sym)
+        last_close = bars[-1][2] if bars else None
         for di, date in enumerate(dates):
             off = di * S + si
             row = series.get(date)
@@ -1576,6 +1992,10 @@ def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
             bar = by_date.get(date)
             if bar is not None and bar[5] is not None:
                 volumes[off] = bar[5]
+            if (sizes is not None and base_cap and last_close
+                    and bar is not None and bar[2]):
+                # 市值代理: 当前市值 × 当日收盘/最新收盘(近似股本不变)
+                sizes[off] = base_cap * bar[2] / last_close
             fwd = _forward_return_dates(by_date, dates, di, horizon,
                                         entry_lag, return_mode)
             gap = _entry_gap(by_date, dates, di, entry_lag)
@@ -1589,26 +2009,87 @@ def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
                 forward[off] = fwd
         if (si + 1) % 20 == 0 or si + 1 == S:
             _emit(progress_cb, "panel", si + 1, S, f"计算因子 {si + 1}/{S}")
-    return Panel(dates, symbols, values, forward, volumes, gaps)
+    return Panel(dates, symbols, values, forward, volumes, gaps, sizes,
+                 [ (industry_map or {}).get(s) for s in symbols ] if industry_map else None)
+
+
+def _resid_on_base(vals, base):
+    """把 vals 对 base 做最小二乘残差(仅用两者都有效的样本), 用于规模中性化。"""
+    n = 0
+    sb = sx = sbb = sxb = 0.0
+    for v, b in zip(vals, base):
+        if v is not None and b is not None:
+            n += 1
+            sb += b
+            sx += v
+            sbb += b * b
+            sxb += b * v
+    if n < 5:
+        return vals
+    mb = sb / n
+    mx = sx / n
+    var = sbb - sb * sb / n
+    if var <= 1e-12:
+        return vals
+    slope = (sxb - sb * sx / n) / var
+    out = list(vals)
+    for i, (v, b) in enumerate(zip(vals, base)):
+        if v is not None and b is not None:
+            out[i] = v - (mx + slope * (b - mb))
+    return out
+
+
+def _is_etf_symbol(sym):
+    c = str(sym or "")
+    return c.startswith(("sh15", "sh16", "sh18", "sh50", "sh51", "sh52",
+                         "sh56", "sh58", "sz15", "sz16", "sz18"))
+
+
+def _group_rank(vals, groups, min_n=4):
+    """行业内分位排名(0~1); 组内样本过少或无行业的股票保持全市场分位。
+    组内分位与全市场分位同尺度, 部分覆盖时也能安全混用。"""
+    out = list(vals)
+    idx = {}
+    for i, (v, g) in enumerate(zip(vals, groups)):
+        if v is not None and g:
+            idx.setdefault(g, []).append(i)
+    for _g, ids in idx.items():
+        if len(ids) < min_n:
+            continue
+        sub = [vals[i] for i in ids]
+        rk = _percentile_rank(sub)
+        for i, r in zip(ids, rk):
+            if r is not None:
+                out[i] = r
+    return out
 
 
 def build_rank_panel(panel, progress_cb=None, cancel_event=None):
-    """一次性构建日期×股票的横截面分位排名, 供 IC/去重/打分复用。"""
+    """一次性构建日期×股票的横截面分位排名, 供 IC/去重/打分复用。
+    panel.neutralize=True 时先剔除市值暴露(因子分位对规模分位回归取残差)。"""
     if panel.ranks is not None:
         return panel.ranks
     S = len(panel.symbols)
     D = len(panel.dates)
+    neutralize = bool(getattr(panel, "neutralize", False) and panel.sizes is not None)
+    use_industry = bool(getattr(panel, "use_industry", False) and panel.industries)
     ranks = {k: array("d", [NAN]) * (D * S) for k in FACTOR_KEYS}
     fwd_rank = array("d", [NAN]) * (D * S)
     for di in range(D):
         _check(cancel_event)
         off = di * S
         fr = _percentile_rank([panel.forward[off + si] for si in range(S)])
+        size_rank = (_percentile_rank([panel.sizes[off + si] for si in range(S)])
+                     if neutralize else None)
         for si, r in enumerate(fr):
             if r is not None:
                 fwd_rank[off + si] = r
         for key in FACTOR_KEYS:
             rk = _percentile_rank([panel.values[key][off + si] for si in range(S)])
+            if size_rank is not None:
+                rk = _percentile_rank(_resid_on_base(rk, size_rank))
+            if use_industry:
+                rk = _group_rank(rk, panel.industries)
             arr = ranks[key]
             for si, r in enumerate(rk):
                 if r is not None:
@@ -1819,6 +2300,114 @@ def _rank_series_corr(panel, k1, k2, sample_dates, S):
     return cov / math.sqrt(vx * vy)
 
 
+def _cap_weights(weights, cap=0.35):
+    """单因子绝对权重上限, 超出部分按比例分给其余因子(防止单因子主导)。"""
+    w = dict(weights)
+    for _ in range(8):
+        over = {k: v for k, v in w.items() if abs(v) > cap + 1e-12}
+        if not over:
+            break
+        excess = sum(abs(v) - cap for v in over.values())
+        for k in over:
+            w[k] = math.copysign(cap, w[k])
+        rest = {k: v for k, v in w.items() if k not in over}
+        rest_sum = sum(abs(v) for v in rest.values())
+        if rest_sum <= 0:
+            break
+        for k, v in rest.items():
+            w[k] = v + math.copysign(excess * abs(v) / rest_sum, v)
+    total = sum(abs(v) for v in w.values())
+    return {k: v / total for k, v in w.items()} if total > 0 else w
+
+
+def _segment_stability(st, date_indices, blocks=3, min_blocks=2, min_ic=0.005):
+    """把 IC 序列按日期分段, 看因子方向是否在各段都成立(持续稳定)。"""
+    ics = st.get("ics") or []
+    if not ics:
+        return 0.0, False
+    dates = sorted((st.get("by_date") or {}).keys())
+    if len(dates) == len(ics):
+        pairs = list(zip(dates, ics))
+    else:
+        pairs = list(zip(date_indices[-len(ics):], ics))
+    lo = min(di for di, _ in pairs)
+    hi = max(di for di, _ in pairs)
+    span = max(1, hi - lo + 1)
+    means = []
+    for b in range(blocks):
+        a = lo + span * b // blocks
+        z = lo + span * (b + 1) // blocks
+        vals = [ic for di, ic in pairs if a <= di < z]
+        if vals:
+            means.append(sum(vals) / len(vals))
+    if len(means) < blocks:
+        return 0.0, False
+    total = sum(means)
+    if total == 0:
+        return 0.0, False
+    sgn = 1 if total > 0 else -1
+    agree = sum(1 for m in means if m * sgn > 0 and abs(m) >= min_ic)
+    return agree / float(blocks), agree >= min_blocks
+
+
+def _greedy_select(panel, eligible, dates, S, max_factors=8,
+                   min_gain=0.0015):
+    """按组合 RankIC 增量做前向贪心选择: 只保留真正提升组合 IC 的因子。
+    与按单因子 ICIR 排序相比, 能自动剔除"单独有效但与其他因子重复"的噪声。"""
+    if not eligible or not dates:
+        return []
+    ranks = panel.ranks
+    fwd = panel.forward
+
+    def comp_ic(items):
+        tw = sum(x[2] for x in items)
+        if tw <= 0:
+            return None
+        ws = [(k, s * st / tw) for k, s, st in items]
+        min_cov = max(1, len(ws) // 2)
+        ics = []
+        for di in dates:
+            off = di * S
+            xs, ys = [], []
+            for si in range(S):
+                y = fwd[off + si]
+                if not math.isfinite(y):
+                    continue
+                tot = aw = 0.0
+                cov = 0
+                for key, w in ws:
+                    rk = ranks[key][off + si]
+                    if math.isfinite(rk):
+                        tot += w * (rk - 0.5)
+                        aw += abs(w)
+                        cov += 1
+                if cov >= min_cov and aw > 0:
+                    xs.append(tot / aw)
+                    ys.append(y)
+            if len(xs) >= 20:
+                ic = _spearman(xs, ys)
+                if ic is not None:
+                    ics.append(ic)
+        return _mean(ics)
+
+    selected = []
+    best_ic = 0.0
+    remaining = list(eligible)
+    while remaining and len(selected) < max_factors:
+        best = None
+        best_val = best_ic
+        for cand in remaining:
+            ic = comp_ic(selected + [cand])
+            if ic is not None and ic > best_val + min_gain:
+                best_val, best = ic, cand
+        if best is None:
+            break
+        selected.append(best)
+        remaining.remove(best)
+        best_ic = best_val
+    return selected
+
+
 def select_weights(panel, stats, date_indices, min_coverage=0.5,
                    min_abs_ic=0.01, min_t=None, min_consistency=0.55,
                    corr_cap=0.85, sign_map=None, cancel_event=None):
@@ -1827,60 +2416,90 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
     min_dates = min(20, max(8, len(date_indices) // 2))
     # 42 个因子同时检验, 样本越长越应提高 t 门槛以控制假阳性
     t_gate = min_t if min_t is not None else (2.0 if len(date_indices) >= 60 else 1.5)
-    eligible = []
-    reasons = {}
-    for key, st in stats.items():
-        why = None
-        ref_mean = st["ew_mean_ic"] if st.get("ew_mean_ic") is not None else st["mean_ic"]
-        ref_icir = st["ew_icir"] if st.get("ew_icir") is not None else st["icir"]
-        if st["n_dates"] < min_dates:
-            why = "有效IC天数不足"
-        elif st["coverage"] < min_coverage:
-            why = "覆盖率不足"
-        elif ref_mean is None:
-            why = "无有效IC"
-        elif abs(ref_mean) < min_abs_ic:
-            why = "|IC|过低"
-        elif st["t"] is None or abs(st["t"]) < t_gate:
-            why = "t值不显著"
-        elif st["consistency"] is None or st["consistency"] < min_consistency:
-            why = "方向不稳定"
-        elif (st.get("recent_mean_ic") is not None and ref_mean is not None
-              and abs(st["recent_mean_ic"]) >= 0.01
-              and (st["recent_mean_ic"] > 0) != (ref_mean > 0)):
-            why = "近期变号"
-        elif sign_map is not None and key in sign_map and not sign_map[key]:
-            why = "样本外变号"
-        if why:
-            reasons[key] = why
-            continue
-        sign = 1.0 if ref_mean > 0 else -1.0
-        strength = (max(0.01, abs(ref_icir or 0.0))
-                    * math.sqrt(max(0.0, st["coverage"]))
-                    * st["n_dates"] / (st["n_dates"] + 20.0))
-        eligible.append((key, sign, strength))
-    eligible.sort(key=lambda x: x[2], reverse=True)
 
-    sample_dates = date_indices[::max(1, len(date_indices) // 24)] or date_indices
+    def collect(gate):
+        elig = []
+        rs = {}
+        for key, st in stats.items():
+            why = None
+            seg_score = 1.0
+            ref_mean = (st["ew_mean_ic"] if st.get("ew_mean_ic") is not None
+                        else st["mean_ic"])
+            ref_icir = st["ew_icir"] if st.get("ew_icir") is not None else st["icir"]
+            if st["n_dates"] < min_dates:
+                why = "有效IC天数不足"
+            elif st["coverage"] < min_coverage:
+                why = "覆盖率不足"
+            elif ref_mean is None:
+                why = "无有效IC"
+            elif abs(ref_mean) < min_abs_ic:
+                why = "|IC|过低"
+            elif st["t"] is None or abs(st["t"]) < gate:
+                why = "t值不显著"
+            elif st["consistency"] is None or st["consistency"] < min_consistency:
+                why = "方向不稳定"
+            elif (st.get("recent_mean_ic") is not None and ref_mean is not None
+                  and abs(st["recent_mean_ic"]) >= 0.01
+                  and (st["recent_mean_ic"] > 0) != (ref_mean > 0)):
+                why = "近期变号"
+            else:
+                prior, _thesis = FACTOR_PRIOR.get(key, (0, ""))
+                if (prior and ref_mean is not None
+                        and (ref_mean > 0) != (prior > 0)
+                        and abs(st["t"] or 0) < 2.5):
+                    why = "与逻辑先验冲突"
+                else:
+                    seg_score, seg_ok = _segment_stability(st, date_indices)
+                    if len(date_indices) >= 20 and not seg_ok:
+                        why = "分段不稳定"
+                    elif sign_map is not None and key in sign_map and not sign_map[key]:
+                        why = "样本外变号"
+            if why:
+                rs[key] = why
+                continue
+            sign = 1.0 if ref_mean > 0 else -1.0
+            # t 值不足 2 的因子按比例降权, 避免弱信号占同样权重
+            t_shrink = min(1.0, abs(st["t"] or 0.0) / 2.0)
+            prior, _thesis = FACTOR_PRIOR.get(key, (0, ""))
+            if prior and ref_mean is not None and (ref_mean > 0) == (prior > 0):
+                logic_boost = 1.1
+            elif prior:
+                logic_boost = 0.8
+            else:
+                logic_boost = 1.0
+            strength = (max(0.01, abs(ref_icir or 0.0))
+                        * math.sqrt(max(0.0, st["coverage"]))
+                        * st["n_dates"] / (st["n_dates"] + 20.0)
+                        * t_shrink * (0.5 + 0.5 * seg_score) * logic_boost)
+            elig.append((key, sign, strength))
+        elig.sort(key=lambda x: x[2], reverse=True)
+        return elig, rs
+
+    # 严格门槛下没有足够因子时逐级放宽, 保证模型不会因一次检验而完全空仓
+    eligible, reasons = [], {}
+    used_gate = t_gate
+    for gate in (t_gate, 1.5, 1.2):
+        eligible, reasons = collect(gate)
+        used_gate = gate
+        if len(eligible) >= 2:
+            break
+
+    sample_dates = date_indices[::max(1, len(date_indices) // 12)] or date_indices
     build_rank_panel(panel)
 
+    # 前向贪心: 只看对组合 RankIC 有增量贡献的因子, 避免"单因子显著但冗余"
+    selected = _greedy_select(panel, eligible, sample_dates, S, max_factors=8)
+    chosen = set(k for k, _s, _st in selected)
     kept = []
     meta = {}
-    for key, sign, strength in eligible:
-        _check(cancel_event)
-        conflict = None
+    for key, sign, strength in selected:
         corr_load = 0.0
-        for k2, _s2, _st2 in kept:
+        for k2 in chosen:
+            if k2 == key:
+                continue
             c = _rank_series_corr(panel, key, k2, sample_dates, S)
             if c is not None:
-                if abs(c) > corr_cap:
-                    conflict = (k2, c)
-                    break
                 corr_load += abs(c)
-        if conflict:
-            reasons[key] = f"与{FACTOR_DEFS[conflict[0]][0]}高相关({conflict[1]:+.2f})"
-            continue
-        # 与已选因子的平均相关性越高, 权重越低, 避免同类信息重复计价
         adj = strength / math.sqrt(1.0 + corr_load)
         kept.append((key, sign, adj))
         meta[key] = {"sign": sign, "strength": strength,
@@ -1891,12 +2510,15 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
     for key in stats:
         if key not in meta:
             meta[key] = {"sign": 0.0, "strength": 0.0, "weight": 0.0,
-                         "reason": reasons.get(key, "未入选")}
+                         "reason": reasons.get(key, "组合增量IC不足")}
     if total > 0:
-        for key, sign, strength in kept:
-            weights[key] = sign * strength / total
-            meta[key]["weight"] = weights[key]
+        weights = {key: sign * strength / total for key, sign, strength in kept}
+        weights = _cap_weights(weights, cap=0.35)
+        for key, w in weights.items():
+            meta[key]["weight"] = w
             meta[key]["reason"] = "入选"
+    meta["__gate__"] = used_gate
+    meta["__gate_requested__"] = t_gate
     return weights, meta
 
 
@@ -2047,6 +2669,13 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 and tr.get("mean_ic") is not None and te.get("mean_ic") is not None):
             sign_map[key] = (tr["mean_ic"] > 0) == (te["mean_ic"] > 0)
     weights, meta = select_weights(panel, train_stats, train_dates, **weight_kwargs)
+    fallback = False
+    if not weights and test_dates:
+        # 训练段无因子通过时, 用全样本权重做样本外诊断(仅参考, 不算证据)
+        all_stats_full = summarize_ic(stats, len(ic_dates), len(panel.symbols))
+        weights, meta = select_weights(panel, all_stats_full, ic_dates,
+                                       **weight_kwargs)
+        fallback = bool(weights)
     if not weights or not test_dates:
         return {"weights": weights, "selected": meta, "sign_map": sign_map,
                 "oos": _summarize_ic_values([], 0),
@@ -2086,7 +2715,8 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
     return {"weights": weights, "selected": meta, "sign_map": sign_map,
             "oos": oos, "equal_oos": equal_oos, "portfolio": portfolio,
             "train_dates": len(train_dates), "test_dates": len(test_dates),
-            "folds": folds, "oos_folds": oos_folds, "note": ""}
+            "folds": folds, "oos_folds": oos_folds, "fallback": fallback,
+            "note": "训练段无因子, 用全样本权重做样本外诊断(偏乐观)" if fallback else ""}
 
 
 # ---------------------------------------------------------------------------
@@ -2115,7 +2745,7 @@ def _price_limit(symbol):
 
 
 def score_latest(panel, weights, universe_rows, threshold=None,
-                 exclude_limit_up=True):
+                 exclude_limit_up=True, smooth=3):
     if not weights or not panel.symbols:
         return []
     di = _latest_di(panel, weights)
@@ -2149,6 +2779,14 @@ def score_latest(panel, weights, universe_rows, threshold=None,
             continue
         # 原始加权分位(缺失因子已按可用权重归一化); 最终得分再做横截面分位映射
         comp = total / abs_total
+        # 近 N 日合成值平均, 降低单日噪声与换手
+        if smooth and smooth > 1 and di > 0:
+            vals = [comp]
+            for dj in range(max(0, di - smooth + 1), di):
+                cj, _c = _composite(rank_panel, weights, dj * S, si)
+                if cj is not None:
+                    vals.append(cj)
+            comp = sum(vals) / len(vals)
         cat_comp = {cat: (cat_sum[cat] / cat_abs[cat] if cat_abs[cat] > 0 else None)
                     for cat, _label in CATEGORIES}
         contribs.sort(key=lambda x: abs(x[0]), reverse=True)
@@ -2232,21 +2870,24 @@ def _evidence_ok(wf):
     pf = wf.get("portfolio") or {}
     folds = [f for f in (wf.get("folds") or []) if f.get("ic") is not None]
     fold_stable = (not folds) or (sum(1 for f in folds if f["ic"] > 0) * 2 >= len(folds))
-    return bool(oos.get("mean_ic") is not None and oos["mean_ic"] > 0
+    return bool(not wf.get("fallback")
+                and oos.get("mean_ic") is not None and oos["mean_ic"] > 0
                 and (pf.get("excess") is None or pf["excess"] > 0)
                 and fold_stable)
 
 
-def annotate_advice(rows, wf, vol_cap=0.8):
+def annotate_advice(rows, wf, vol_cap=0.8, market_ok=True):
     """基于因子得分、横截面排名和样本外证据, 标注次日研究候选。
-    样本外 IC/组合超额不同时为正时, 不输出"强候选/候选", 最多"谨慎候选"。"""
+    样本外 IC/组合超额不同时为正时, 不输出"强候选/候选", 最多"谨慎候选";
+    指数跌破 MA20 时整体降一级。"""
     oos = wf.get("oos") or {}
     pf = wf.get("portfolio") or {}
     oos_ic = oos.get("mean_ic")
     excess = pf.get("excess")
     folds = [f for f in (wf.get("folds") or []) if f.get("ic") is not None]
     fold_stable = (not folds) or (sum(1 for f in folds if f["ic"] > 0) * 2 >= len(folds))
-    evidence = (oos_ic is not None and oos_ic > 0
+    evidence = (not wf.get("fallback")
+                and oos_ic is not None and oos_ic > 0
                 and (excess is None or excess > 0) and fold_stable)
     n = len(rows)
     for r in rows:
@@ -2277,6 +2918,15 @@ def annotate_advice(rows, wf, vol_cap=0.8):
                 reason += "；20日波动偏高"
             elif label == "谨慎候选":
                 reason += "；20日波动偏高"
+        if not market_ok:
+            if label == "强候选":
+                label = "候选"
+                reason += "；指数跌破MA20"
+            elif label == "候选":
+                label = "观察"
+                reason += "；指数跌破MA20"
+            elif label == "谨慎候选":
+                reason += "；指数跌破MA20"
         pct = r.get("pct")
         if pct is not None and pct >= 7:
             reason += "；当日涨幅偏高"
@@ -2294,6 +2944,7 @@ def _empty_factor_row(key):
         "mean_ic": None, "icir": None, "t": None, "coverage": 0.0,
         "recent_ic": None, "win_rate": None, "ew_icir": None,
         "sign": 0, "weight": 0.0, "status": "无数据", "n_dates": 0,
+        "logic": "无先验", "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
     }
 
 
@@ -2301,7 +2952,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
                       exclude_st=True, exclude_limit_up=True, threshold=None,
                       entry_lag=1, return_mode="open_to_close", workers=4,
                       use_cache=True, market="a", progress_cb=None,
-                      cancel_event=None):
+                      cancel_event=None, neutralize=False,
+                      industry_neutral=False):
     t0 = time.time()
     if market == "crypto":
         _emit(progress_cb, "universe", 0, 1, "抓取加密成交额池...")
@@ -2336,6 +2988,50 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
     if not universe:
         raise RuntimeError("池为空: 数据接口失败或被限流")
     symbols = [u["symbol"] for u in universe]
+    # 行业/规模中性化: 东财 A股列表一次给出行业与流通市值; 覆盖不足时自动降级
+    style = {}
+    if market in ("a", "all", "etf"):
+        try:
+            style = fetch_a_style_map(max(limit, len(symbols)))
+        except Exception:
+            style = {}
+    size_map = {}
+    industry_map = {}
+    for u in universe:
+        sym = u["symbol"]
+        st = style.get(sym) or {}
+        if st.get("cap"):
+            size_map[sym] = st["cap"]
+        else:
+            cap = u.get("float_cap") or u.get("mktcap")
+            if cap:
+                size_map[sym] = cap * 1e4        # 新浪为万元 -> 元
+            elif u.get("market_cap"):
+                size_map[sym] = u["market_cap"]  # 美股为美元市值
+        ind = st.get("industry") or u.get("industry")
+        if ind:
+            industry_map[sym] = ind
+    # 东财列表不可用时, 用已缓存的行业(选股器/评估产生)补齐
+    if len(industry_map) < max(20, int(len(symbols) * 0.6)):
+        try:
+            with open(INDUSTRY_CACHE_FILE, "r", encoding="utf-8") as f:
+                icache = json.load(f)
+        except Exception:
+            icache = {}
+        for u in universe:
+            sym = u["symbol"]
+            if not industry_map.get(sym):
+                ind = icache.get(sym)
+                if ind and ind != "—":
+                    industry_map[sym] = ind
+    if len(size_map) < max(20, len(symbols) // 2):
+        size_map = {}
+    stock_syms = [s for s in symbols if not _is_etf_symbol(s)]
+    ind_cov = sum(1 for s in stock_syms if industry_map.get(s))
+    use_industry = bool(industry_neutral and stock_syms
+                        and ind_cov >= max(20, int(len(stock_syms) * 0.3)))
+    if not use_industry:
+        industry_map = {}
     _check(cancel_event)
 
     cache = _load_cache() if use_cache else {"bars": {}, "miss": {}}
@@ -2359,7 +3055,11 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
     panel = build_panel(bars_by_symbol, index_bars, lookback=lookback,
                         horizon=horizon, entry_lag=entry_lag,
                         return_mode=return_mode, progress_cb=progress_cb,
-                        cancel_event=cancel_event)
+                        cancel_event=cancel_event,
+                        size_map=size_map if neutralize else None,
+                        industry_map=industry_map if use_industry else None)
+    panel.neutralize = bool(neutralize and panel.sizes is not None)
+    panel.use_industry = use_industry
     _check(cancel_event)
 
     _emit(progress_cb, "ic", 0, 1, "构建横截面排名...")
@@ -2378,8 +3078,10 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         panel, all_stats, ic_dates, sign_map=wf.get("sign_map"))
     stocks = score_latest(panel, live_weights, universe, threshold=threshold,
                           exclude_limit_up=exclude_limit_up)
+    regime = _index_regime(index_bars)
     stocks = annotate_advice(stocks, wf,
-                             vol_cap=1.5 if market == "crypto" else 0.8)
+                             vol_cap=1.5 if market == "crypto" else 0.8,
+                             market_ok=True if regime is None else regime)
     market_by_symbol = {u.get("symbol"): u.get("market", market) for u in universe}
     for r in stocks:
         r["market"] = market_by_symbol.get(r.get("symbol"), market)
@@ -2408,6 +3110,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
             "sign": 1 if ((st.get("ew_mean_ic") if st.get("ew_mean_ic") is not None
                            else st["mean_ic"]) > 0) else -1,
             "weight": w, "status": status, "n_dates": st["n_dates"],
+            "logic": _logic_status(key, st),
+            "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
         })
     factor_rows.sort(key=lambda r: (abs(r["weight"]), abs(r["mean_ic"] or 0)),
                      reverse=True)
@@ -2430,6 +3134,19 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
     pf = wf.get("portfolio") or {}
     if pf.get("excess") is not None and pf["excess"] <= 0:
         warnings.append("样本外Top20未跑赢等权基准, 买入标注已降级")
+    if regime is False:
+        warnings.append("指数跌破MA20, 买入标注已整体降级")
+    if panel.use_industry:
+        warnings.append("因子已做行业+规模中性化")
+    elif panel.neutralize:
+        warnings.append("因子已做规模中性化(行业数据覆盖不足)")
+    gate_used = live_meta.get("__gate__")
+    gate_req = live_meta.get("__gate_requested__")
+    if (gate_used is not None and gate_req is not None
+            and gate_used < gate_req - 1e-9):
+        warnings.append(f"严格t门槛下因子不足, 已放宽至{gate_used:g}")
+    if wf.get("fallback"):
+        warnings.append("训练段无因子通过, 样本外数值使用全样本权重, 仅作诊断")
     if market == "crypto":
         warnings.append("加密日K为UTC日线, 当日未收盘bar不参与; 7x24交易无涨跌停")
     else:
@@ -2453,6 +3170,11 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "n_buy": n_buy,
         "n_caution": n_caution,
         "evidence_ok": _evidence_ok(wf),
+        "neutralize": bool(panel.neutralize),
+        "industry_neutral": bool(panel.use_industry),
+        "t_gate": live_meta.get("__gate__"),
+        "fallback": bool(wf.get("fallback")),
+        "market_regime": ("up" if regime else "down") if regime is not None else "unknown",
         "asof": stocks[0]["asof"] if stocks else (panel.dates[-1] if panel.dates else ""),
         "horizon": horizon,
         "entry_lag": entry_lag,

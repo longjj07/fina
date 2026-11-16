@@ -1,0 +1,11 @@
+{"ts": "2026-11-16 16:40:39", "testnet": true, "live": false, "symbol": "SOLUSDT", "side": "BUY", "quote": 40.0, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:40:40", "testnet": true, "live": false, "symbol": "BTCUSDT", "side": "BUY", "quote": 40.0, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:40:41", "testnet": true, "live": false, "symbol": "TRUMPUSDT", "side": "BUY", "quote": 40.0, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:40:41", "testnet": true, "live": false, "symbol": "XRPUSDT", "side": "BUY", "quote": 40.0, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:40:42", "testnet": true, "live": false, "symbol": "BNBUSDT", "side": "BUY", "quote": 40.0, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:49:40", "testnet": true, "live": false, "symbol": "SOLUSDT", "side": "BUY", "quote": 66.66, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:49:41", "testnet": true, "live": false, "symbol": "BTCUSDT", "side": "BUY", "quote": 66.66, "ok": false, "error": "[-1021] Timestamp for this request is outside of the recvWindow."}
+{"ts": "2026-11-16 16:49:47", "testnet": true, "live": false, "symbol": "TRUMPUSDT", "side": "BUY", "quote": 66.66, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:56:49", "testnet": true, "live": false, "symbol": "SOLUSDT", "side": "BUY", "quote": 66.66, "ok": true, "response": {}}
+{"ts": "2026-11-16 16:56:50", "testnet": true, "live": false, "symbol": "BTCUSDT", "side": "BUY", "quote": 66.66, "ok": false, "error": "[-1021] Timestamp for this request is outside of the recvWindow."}
+{"ts": "2026-11-16 16:56:56", "testnet": true, "live": false, "symbol": "TRUMPUSDT", "side": "BUY", "quote": 66.66, "ok": true, "response": {}}
