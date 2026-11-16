@@ -150,13 +150,18 @@ _EM_OFF_TTL = 60.0
 # ---------------------------------------------------------------------------
 
 def sina_code(raw):
-    """A股/港股/指数用 sh600519 / hk00700 形式; 美股仍走腾讯(需要交易所后缀)。"""
+    """A股/港股/美股/指数统一转新浪代码: sh600519 / hk00700 / gb_aapl。"""
     c = classify_symbol(raw)
     if not c or not raw:
         return None
-    tcode, disp, mkt = c
+    tcode, _disp, mkt = c
     if mkt == "us":
-        return None
+        t = tcode[2:]
+        for suf in (".OQ", ".N", ".A", ".O", ".PK", ".P"):
+            if t.endswith(suf):
+                t = t[:-len(suf)]
+                break
+        return "gb_" + t.lower().replace("-", ".")
     return tcode
 
 
@@ -174,7 +179,7 @@ def _parse_sina_block(code, body):
         if prev is None and pct not in (None, -100.0):
             prev = price / (1 + pct / 100.0)
         return {
-            "name": p[0].strip(), "qt_code": p[0].strip(),
+            "name": p[0].strip(), "qt_code": code[3:].upper(),
             "price": price, "change": change, "pct": pct,
             "open": to_float(p[5]), "high": to_float(p[6]), "low": to_float(p[7]),
             "prev_close": prev, "volume": to_float(p[10], 0),
@@ -3329,7 +3334,7 @@ class StockMonitorApp:
                            "factor_show_n": getattr(self, "factor_show_n", 50)},
                           f, ensure_ascii=False, indent=2)
         except Exception as e:
-            print("配置保存失败:", e)
+            _LOG.warning("配置保存失败: %s", e)
 
     def _up_color(self):
         if self.cn_color:
@@ -3524,6 +3529,7 @@ class StockMonitorApp:
         threading.Thread(target=self._worker, daemon=True).start()
 
     def _worker(self):
+        last_err = 0.0
         while not self._stop:
             started = time.time()
             try:
@@ -3531,8 +3537,10 @@ class StockMonitorApp:
                 res["ts"] = time.strftime("%H:%M:%S")
                 self._queue.put(res)
             except Exception as e:
-                print("抓取异常:", e)
-                _LOG.exception("自选行情抓取异常")
+                # 1 秒轮询下同一错误最多每分钟记一次, 避免刷爆日志
+                if time.time() - last_err > 60:
+                    _LOG.warning("自选行情抓取异常: %s", e)
+                    last_err = time.time()
             # 固定节拍: 抓取耗时计入间隔, 1 秒档不会被网络耗时拖成 2 秒
             wait = max(0.2, self.interval - (time.time() - started))
             self._refresh_event.wait(timeout=wait)
@@ -3652,19 +3660,21 @@ class StockMonitorApp:
 
     def _render_table(self):
         up, down = self._up_color()
-        self.tree.delete(*self.tree.get_children())
         with self._lock:
             syms = list(self.watchlist)
         if self.watch_sort_col:
             syms = self._sorted_watch(syms)
+        order, values, tags = [], {}, {}
         for sym in syms:
             entry = self.stock_results.get(sym)
             c = classify_symbol(sym)
             mkt = c[2] if c else ""
             if not entry or entry[0] is None:
-                self.tree.insert("", "end", values=(
+                order.append(sym)
+                values[sym] = (
                     MARKET_LABEL.get(mkt, "?"), sym, "--", "--", "--", "--", "--",
-                    "--", "--", "--", "--", "--", "获取失败"), tags=("flat",))
+                    "--", "--", "--", "--", "--", "--", "--", "获取失败")
+                tags[sym] = "flat"
                 continue
             d, _ = entry
             chg = d.get("change") or 0
@@ -3677,7 +3687,9 @@ class StockMonitorApp:
                 sf = lambda v: "--" if v is None else f"{v:+.3f}"
             else:
                 pf, sf = fmt_price, fmt_signed
-            vals = (
+            order.append(sym)
+            tags[sym] = tag
+            values[sym] = (
                 "ETF/LOF" if etf else MARKET_LABEL.get(mkt, "?"),
                 sym,
                 d.get("name") or "",
@@ -3694,8 +3706,30 @@ class StockMonitorApp:
                 fmt_vol(d.get("volume")),
                 d.get("time") or "",
             )
-            self.tree.insert("", "end", values=vals, tags=(tag,))
-        n = len(syms)
+
+        # 原地更新: 1 秒刷新不整表重建, 保持滚动位置与选中行
+        cur = {}
+        for iid in self.tree.get_children(""):
+            row = self.tree.item(iid, "values")
+            if row and len(row) > 1:
+                cur[str(row[1])] = iid
+        for sym, iid in list(cur.items()):
+            if sym not in values:
+                self.tree.delete(iid)
+                cur.pop(sym, None)
+        for sym in order:
+            iid = cur.get(sym)
+            if iid:
+                self.tree.item(iid, values=values[sym], tags=(tags[sym],))
+            else:
+                cur[sym] = self.tree.insert("", "end", values=values[sym],
+                                            tags=(tags[sym],))
+        desired = [cur[s] for s in order]
+        if list(self.tree.get_children("")) != desired:
+            for idx, iid in enumerate(desired):
+                self.tree.move(iid, "", idx)
+
+        n = len(order)
         ok = len(self.stock_results)
         src = self.quote_source or "新浪/腾讯自动"
         self.status_var.set(

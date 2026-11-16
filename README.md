@@ -498,7 +498,7 @@ pip install pywencai        # 会带装 pandas/requests 等
 
 | 用途 | 数据源 | 说明 |
 |---|---|---|
-| 自选股 / 指数报价 | 新浪 `hq.sinajs.cn` 批量（主）+ 腾讯 `qt.gtimg.cn` 回退 | 一次请求批量取 A股/港股/ETF/指数；美股走腾讯 |
+| 自选股 / 指数报价 | 新浪 `hq.sinajs.cn` 批量（主，A股/港股/ETF/指数/美股 `gb_`）+ 腾讯 `qt.gtimg.cn` 回退 | 一次请求批量取全部自选，约 0.2 秒，支撑 1 秒刷新；Yahoo 仍用于筛选/因子/日K/详情 |
 | 加密货币报价 | Binance `ticker/24hr`（主）+ OKX tickers 回退 | USDT 现货，7x24 实时 |
 | 选股器 A股列表 | 新浪 `Market_Center.getHQNodeData`（node=hs_a） | 涨跌幅/换手率/成交额，按涨跌幅排序分页 |
 | 选股器 美股列表 | Yahoo 预置筛选（主）；东财美股列表回退 | 报价/涨跌幅/量比/换手/市值/行业；与因子选股共用同一接口 |
