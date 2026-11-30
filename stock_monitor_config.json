@@ -42,9 +42,9 @@
   "factor_threshold": 50.0,
   "factor_exclude_st": true,
   "factor_exclude_limit": true,
-  "factor_neutralize": false,
+  "factor_neutralize": true,
   "factor_ma": "全部",
   "factor_vol": "全部",
-  "factor_market": "crypto",
+  "factor_market": "us",
   "factor_show_n": 100
 }

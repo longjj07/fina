@@ -45,6 +45,11 @@ except Exception:
     factor_engine = None
 
 try:
+    import cache_db
+except Exception:
+    cache_db = None
+
+try:
     import executor as binance_exec
 except Exception:
     binance_exec = None
@@ -306,6 +311,18 @@ _LOG = _file_logger("fina", LOG_FILE)
 # 币安操作日志单独落盘, 不在界面展示
 BN_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "binance.log")
 _BN_LOG = _file_logger("fina.binance", BN_LOG_FILE)
+# 自选主力资金快照(批量请求, 5 秒内复用)
+_FLOW_SNAP = {"ts": 0.0, "map": {}, "busy": False, "next": 0.0}
+_FLOW_SNAP_TTL = 5.0
+# 龙虎榜机构席位快照(收盘后更新, 30 分钟内复用)
+_LHB_SNAP = {"ts": 0.0, "map": {}, "busy": False, "next": 0.0}
+_LHB_SNAP_TTL = 1800.0
+# 加密行情(境外源延迟高): 后台刷新, 1 秒轮询用缓存, 不阻塞主刷新
+_CRYPTO_SNAP = {"ts": 0.0, "map": {}, "busy": False}
+_CRYPTO_SNAP_TTL = 8.0
+# 昨日指标(昨涨幅/连涨/量比)冷启动时后台补齐, 不阻塞 1 秒行情循环
+_PREV_INFLIGHT = set()
+_PREV_LOCK = threading.Lock()
 
 
 def _log_thread_error(args):
@@ -443,6 +460,12 @@ def _http(url, headers, timeout=8):
     global _DIRECT_OPENER
     req = urllib.request.Request(url, headers=headers)
     if _is_domestic(url) or not _proxy_usable():
+        # 国内直连: 复用 factor_engine 的线程本地 TLS 连接, 失败回退 urllib
+        if factor_engine is not None:
+            try:
+                return factor_engine._keepalive_get(url, headers, timeout)
+            except Exception:
+                pass
         if _DIRECT_OPENER is None:
             _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with _DIRECT_OPENER.open(req, timeout=timeout) as r:
@@ -559,6 +582,20 @@ def fmt_amount(v):
     if v >= 1e4:
         return f"{v / 1e4:.2f}万"
     return f"{v:,.0f}"
+
+
+def fmt_flow_amount(v):
+    """主力净额: 带符号的 亿/万。"""
+    if v is None:
+        return "--"
+    v = float(v)
+    sign = "+" if v > 0 else ("-" if v < 0 else "")
+    a = abs(v)
+    if a >= 1e8:
+        return f"{sign}{a / 1e8:.2f}亿"
+    if a >= 1e4:
+        return f"{sign}{a / 1e4:.1f}万"
+    return f"{sign}{a:,.0f}"
 
 
 # ---------------------------------------------------------------------------
@@ -1753,6 +1790,7 @@ KLINE_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://gu.qq.com/"}
 _KLINE_CACHE = {}       # symbol -> 昨日指标 dict(当日有效)
 _KLINE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kline_cache.json")
 _KLINE_FAIL_TS = {}     # symbol -> 上次失败时间(负缓存, 避免反复重试打爆接口)
+_KLINE_LOCK = threading.Lock()
 _KLINE_FAIL_TTL = 600.0
 _KLINE_TENCENT_OFF_UNTIL = 0.0
 _KLINE_TENCENT_FAILS = 0
@@ -1880,22 +1918,61 @@ def fetch_prev_metrics(symbol):
         _KLINE_FAIL_TS[symbol] = time.time()
         return None
     _KLINE_CACHE[symbol] = m
+    if cache_db is not None:
+        cache_db.put("prev", symbol,
+                     {"date": time.strftime("%Y-%m-%d"), "m": m})
     return m
 
 
+def _warm_prev(ksym):
+    """后台补齐昨日指标; 同一标的只跑一个线程, 不阻塞行情主循环。"""
+    with _PREV_LOCK:
+        if ksym in _PREV_INFLIGHT or ksym in _KLINE_CACHE:
+            return
+        fail = _KLINE_FAIL_TS.get(ksym)
+        if fail and time.time() - fail < _KLINE_FAIL_TTL:
+            return
+        _PREV_INFLIGHT.add(ksym)
+
+    def work():
+        try:
+            fetch_prev_metrics(ksym)
+        finally:
+            with _PREV_LOCK:
+                _PREV_INFLIGHT.discard(ksym)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def _load_kline_cache():
+    today = time.strftime("%Y-%m-%d")
+    if cache_db is not None:
+        for sym, ent in cache_db.load_all("prev").items():
+            data = ent.get("data")
+            if (isinstance(data, dict) and data.get("date") == today
+                    and isinstance(data.get("m"), dict)):
+                _KLINE_CACHE[sym] = data["m"]
+        if _KLINE_CACHE:
+            return
     try:
         with open(_KLINE_CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if data.get("_saved") == time.strftime("%Y-%m-%d"):
+        if data.get("_saved") == today:
             for k, v in data.items():
                 if not k.startswith("_") and isinstance(v, dict):
                     _KLINE_CACHE[k] = v
+            if cache_db is not None and _KLINE_CACHE:
+                cache_db.put_many("prev", {
+                    k: {"date": today, "m": v} for k, v in _KLINE_CACHE.items()})
     except Exception:
         pass
 
 
 def _save_kline_cache():
+    """昨日指标已按 symbol 写入 SQLite; 这里只清理超过 3 天的行。"""
+    if cache_db is not None:
+        cache_db.prune("prev", 3 * 86400)
+        return
     try:
         data = {"_saved": time.strftime("%Y-%m-%d")}
         data.update(_KLINE_CACHE)
@@ -3274,7 +3351,7 @@ class StockMonitorApp:
             self.factor_threshold = _cf("factor_threshold", 60.0, 0.0, 100.0)
             self.factor_exclude_st = bool(cfg.get("factor_exclude_st", True))
             self.factor_exclude_limit = bool(cfg.get("factor_exclude_limit", True))
-            self.factor_neutralize = bool(cfg.get("factor_neutralize", False))
+            self.factor_neutralize = bool(cfg.get("factor_neutralize", True))
             _ma = str(cfg.get("factor_ma", "全部"))
             _ma = {"上20": "站上MA20", "下20": "跌破MA20"}.get(_ma, _ma)
             _valid = ("全部", "站上MA5", "跌破MA5", "站上MA10", "跌破MA10",
@@ -3300,7 +3377,7 @@ class StockMonitorApp:
             self.factor_threshold = 60.0
             self.factor_exclude_st = True
             self.factor_exclude_limit = True
-            self.factor_neutralize = False
+            self.factor_neutralize = True
             self.factor_ma = "全部"
             self.factor_vol = "全部"
             self.factor_market = "all"
@@ -3496,10 +3573,10 @@ class StockMonitorApp:
 
         # 表格
         cols = ("mkt", "code", "name", "concept", "price", "change", "pct", "pct_prev", "delta",
-                "open", "high", "low", "prev", "volume", "time")
+                "flowamt", "flowpct", "lhb", "open", "high", "low", "prev", "volume", "time")
         headers = ("市场", "代码", "名称", "概念/板块", "现价", "涨跌", "涨跌幅", "昨涨幅", "涨幅差",
-                   "开盘", "最高", "最低", "昨收", "成交量", "更新时间")
-        widths = (48, 76, 108, 190, 82, 82, 82, 76, 76, 78, 78, 78, 78, 90, 128)
+                   "主力净额", "主力净占比", "龙虎榜", "开盘", "最高", "最低", "昨收", "成交量", "更新时间")
+        widths = (48, 76, 108, 190, 82, 82, 82, 76, 76, 100, 92, 118, 78, 78, 78, 78, 90, 128)
         self.watch_cols = cols
         self.watch_headers = dict(zip(cols, headers))
         tf = ttk.Frame(self.tab_watch, padding=(8, 4))
@@ -3564,10 +3641,81 @@ class StockMonitorApp:
             items.append((tcode, sina_code(tcode), tcode))
 
         quotes, sources = fetch_quotes_auto(items)
-        crypto_quotes, _crypto_src = ({}, "")
+        crypto_quotes = {}
         if crypto_syms:
-            crypto_quotes, _crypto_src = fetch_crypto_quotes(crypto_syms)
+            # 境外加密接口可能被墙/限频; 后台刷新, 主循环只读缓存
+            if (time.time() - _CRYPTO_SNAP["ts"] >= _CRYPTO_SNAP_TTL
+                    and not _CRYPTO_SNAP["busy"]):
+                _CRYPTO_SNAP["busy"] = True
+
+                def _bg_crypto(syms=tuple(crypto_syms)):
+                    try:
+                        q, _src = fetch_crypto_quotes(list(syms))
+                        if q:
+                            _CRYPTO_SNAP["map"] = q
+                            _CRYPTO_SNAP["ts"] = time.time()
+                    except Exception:
+                        pass
+                    finally:
+                        _CRYPTO_SNAP["busy"] = False
+
+                threading.Thread(target=_bg_crypto, daemon=True).start()
+            crypto_quotes = _CRYPTO_SNAP["map"]
             quotes.update(crypto_quotes)
+
+        # 主力资金(大单+超大单)批量快照: A股/港股/美股; 后台刷新, 主循环只读缓存
+        flow_map = _FLOW_SNAP["map"]
+        if (time.time() - _FLOW_SNAP["ts"] >= _FLOW_SNAP_TTL
+                and time.time() >= _FLOW_SNAP.get("next", 0.0)
+                and not _FLOW_SNAP["busy"]):
+            canon = {}
+            for sym in syms:
+                c2 = classify_symbol(sym)
+                if c2 and c2[2] != "cr":
+                    canon[c2[0]] = sym
+            _FLOW_SNAP["busy"] = True
+
+            def _bg_flow(mapping=dict(canon)):
+                try:
+                    snap = factor_engine.fetch_flow_snapshot(list(mapping))
+                    if snap:
+                        _FLOW_SNAP["map"] = {mapping[k]: v for k, v in snap.items()
+                                             if k in mapping}
+                        _FLOW_SNAP["ts"] = time.time()
+                        _FLOW_SNAP["next"] = time.time() + _FLOW_SNAP_TTL
+                    else:
+                        _FLOW_SNAP["next"] = time.time() + 60
+                except Exception:
+                    _FLOW_SNAP["next"] = time.time() + 60
+                finally:
+                    _FLOW_SNAP["busy"] = False
+
+            threading.Thread(target=_bg_flow, daemon=True).start()
+
+        # 龙虎榜机构席位(仅 A股): 盘中数据不变, 后台低频刷新
+        lhb_map = _LHB_SNAP["map"]
+        if (time.time() - _LHB_SNAP["ts"] >= _LHB_SNAP_TTL
+                and time.time() >= _LHB_SNAP.get("next", 0.0)
+                and not _LHB_SNAP["busy"]
+                and any((classify_symbol(s) or ("", "", ""))[2] in ("sh", "sz", "bj")
+                        for s in syms)):
+            _LHB_SNAP["busy"] = True
+
+            def _bg_lhb():
+                try:
+                    snap = factor_engine.lhb_snapshot(20)
+                    if snap:
+                        _LHB_SNAP["map"] = snap
+                        _LHB_SNAP["ts"] = time.time()
+                        _LHB_SNAP["next"] = time.time() + _LHB_SNAP_TTL
+                    else:
+                        _LHB_SNAP["next"] = time.time() + 300
+                except Exception:
+                    _LHB_SNAP["next"] = time.time() + 300
+                finally:
+                    _LHB_SNAP["busy"] = False
+
+            threading.Thread(target=_bg_lhb, daemon=True).start()
 
         stocks = {}
         prev_items = []
@@ -3580,21 +3728,32 @@ class StockMonitorApp:
                 continue
             _tcode, _disp, mkt = c
             ksym = ("us" + data["qt_code"]) if (mkt == "us" and data.get("qt_code")) else c[0]
+            fl = flow_map.get(sym) or {}
+            data["flow_main"] = fl.get("main")
+            data["flow_pct"] = fl.get("pct")
+            if mkt in ("sh", "sz", "bj"):
+                lh = lhb_map.get(c[0]) or {}
+                data["lhb_net"] = lh.get("net")
+                data["lhb_days"] = lh.get("days")
+                data["lhb_known"] = bool(lhb_map)
             stocks[sym] = [data, mkt]
             prev_items.append((sym, ksym))
 
         def attach_prev(item):
             sym, ksym = item
-            m = fetch_prev_metrics(ksym)
+            # 只读缓存: 冷启动时缺失就先用 "--", 后台线程补齐, 不拖慢 1 秒循环
+            with _KLINE_LOCK:
+                m = _KLINE_CACHE.get(ksym)
+            if m is None:
+                _warm_prev(ksym)
             return sym, m
 
         if prev_items:
-            with ThreadPoolExecutor(max_workers=20) as ex:
-                for sym, m in ex.map(attach_prev, prev_items):
-                    data = stocks.get(sym)
-                    if data and m and m.get("p") is not None and data[0].get("pct") is not None:
-                        data[0]["pct_prev"] = m["p"]
-                        data[0]["delta"] = round(data[0]["pct"] - m["p"], 2)
+            for sym, m in map(attach_prev, prev_items):
+                data = stocks.get(sym)
+                if data and m and m.get("p") is not None and data[0].get("pct") is not None:
+                    data[0]["pct_prev"] = m["p"]
+                    data[0]["delta"] = round(data[0]["pct"] - m["p"], 2)
 
         # 板块概念(A股/ETF, 磁盘缓存; 首次抓取后基本不再请求)
         def attach_conc(sym):
@@ -3660,6 +3819,17 @@ class StockMonitorApp:
 
     def _render_table(self):
         up, down = self._up_color()
+
+        def lhb_cell(d):
+            v = d.get("lhb_net")
+            if v is None:
+                return "未上榜" if d.get("lhb_known") else "--"
+            txt = fmt_flow_amount(v)
+            days = d.get("lhb_days")
+            if days:
+                txt += f" {days}天"
+            return txt
+
         with self._lock:
             syms = list(self.watchlist)
         if self.watch_sort_col:
@@ -3673,7 +3843,7 @@ class StockMonitorApp:
                 order.append(sym)
                 values[sym] = (
                     MARKET_LABEL.get(mkt, "?"), sym, "--", "--", "--", "--", "--",
-                    "--", "--", "--", "--", "--", "--", "--", "获取失败")
+                    "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "获取失败")
                 tags[sym] = "flat"
                 continue
             d, _ = entry
@@ -3699,6 +3869,9 @@ class StockMonitorApp:
                 fmt_pct(d.get("pct")),
                 fmt_pct(d.get("pct_prev")),
                 fmt_pct(d.get("delta")),
+                fmt_flow_amount(d.get("flow_main")),
+                fmt_pct(d.get("flow_pct")),
+                lhb_cell(d),
                 pf(d.get("open")),
                 pf(d.get("high")),
                 pf(d.get("low")),
@@ -4367,6 +4540,12 @@ class StockMonitorApp:
         if not entry or entry[0] is None:
             return None
         d = entry[0]
+        if col == "flowamt":
+            return d.get("flow_main")
+        if col == "flowpct":
+            return d.get("flow_pct")
+        if col == "lhb":
+            return d.get("lhb_net")
         if col in WATCH_NUMERIC_COLS:
             return d.get(col)
         if col == "code":
@@ -5122,14 +5301,16 @@ class StockMonitorApp:
         self.factor_show_var.trace_add("write", lambda *a: self._render_factor_results())
         self.factor_buy_only_var.trace_add("write", lambda *a: self._render_factor_results())
 
-        rcols = ("rank", "code", "name", "price", "pct", "score", "ma", "vol2",
-                 "advice", "evidence", "mom", "trend", "vol", "liq",
-                 "pattern", "market", "ind", "top", "industry", "concept", "asof")
-        rheaders = ("排名", "代码", "名称", "现价", "涨跌幅", "因子得分", "均线", "量/前2日",
-                    "次日建议", "模型证据", "动量", "趋势", "波动", "流动性",
-                    "形态", "市场", "指标", "主要贡献", "行业", "概念/板块", "数据日")
-        rwidths = (44, 66, 96, 70, 68, 62, 92, 76, 84, 62, 50, 50, 50, 54,
-                   50, 50, 50, 190, 78, 190, 78)
+        rcols = ("rank", "code", "name", "price", "pct", "pe", "pb", "score", "ma", "vol2",
+                 "advice", "evidence", "flow1", "flow5", "flow20", "sup5", "lhb",
+                 "mom", "trend", "vol", "liq", "flow", "value", "pattern", "market",
+                 "ind", "top", "industry", "concept", "asof")
+        rheaders = ("排名", "代码", "名称", "现价", "涨跌幅", "PE", "PB", "因子得分", "均线", "量/前2日",
+                    "次日建议", "模型证据", "主力1日", "主力5日", "主力20日", "超大单5日",
+                    "龙虎榜20日", "动量", "趋势", "波动", "流动性", "资金流", "估值", "形态",
+                    "市场", "指标", "主要贡献", "行业", "概念/板块", "数据日")
+        rwidths = (44, 66, 96, 70, 68, 58, 58, 62, 92, 76, 84, 62, 66, 66, 70, 76, 116,
+                   50, 50, 50, 54, 56, 50, 50, 50, 50, 190, 78, 190, 78)
         self.factor_cols = rcols
         self.factor_headers = dict(zip(rcols, rheaders))
         rbox = ttk.Frame(rf)
@@ -5459,9 +5640,9 @@ class StockMonitorApp:
 
         tf = ttk.Frame(win, padding=(10, 2))
         tf.pack(fill="both", expand=True)
-        cols = ("name", "cat", "ic", "t", "logic", "weight", "status", "thesis")
-        headers = ("因子", "类别", "平均IC", "t值", "逻辑", "权重", "状态", "金融逻辑")
-        widths = (136, 56, 66, 50, 58, 58, 150, 300)
+        cols = ("name", "cat", "ic", "t", "logic", "turn", "fdr", "weight", "status", "thesis")
+        headers = ("因子", "类别", "平均IC", "t值", "逻辑", "换手", "FDR q", "权重", "状态", "金融逻辑")
+        widths = (136, 56, 66, 50, 58, 54, 58, 58, 150, 280)
         tree = ttk.Treeview(tf, columns=cols, show="headings")
         for c, h, w in zip(cols, headers, widths):
             tree.heading(c, text=h)
@@ -5484,7 +5665,10 @@ class StockMonitorApp:
                 r.get("label"), r.get("category_label"),
                 "--" if ic is None else f"{ic:+.4f}",
                 "--" if t is None else f"{t:+.1f}",
-                logic, f"{(r.get('weight') or 0) * 100:+.1f}%",
+                logic,
+                "--" if r.get("turnover") is None else f"{r['turnover']:.2f}",
+                "--" if r.get("fdr") is None else f"{r['fdr']:.2f}",
+                f"{(r.get('weight') or 0) * 100:+.1f}%",
                 r.get("status") or "", r.get("thesis") or "—",
             ), tags=({"冲突": "bad", "一致": "ok"}.get(logic, "na"),))
         ttk.Label(win, text="先验方向定义在 factor_engine.FACTOR_PRIOR，可自行调整；"
@@ -5717,9 +5901,21 @@ class StockMonitorApp:
         if col == "evidence":
             return 1 if r.get("evidence") == "正向" else 0
         cat_key = {"mom": "momentum", "trend": "trend", "vol": "volatility",
-                   "liq": "liquidity", "pattern": "pattern", "market": "market"}.get(col)
+                   "liq": "liquidity", "flow": "flow", "value": "value",
+                   "pattern": "pattern",
+                   "market": "market", "ind": "indicator"}.get(col)
         if cat_key:
             return (r.get("cat_scores") or {}).get(cat_key)
+        if col == "pe":
+            return r.get("pe_ttm")
+        if col == "pb":
+            return r.get("pb_mrq")
+        if col in ("flow1", "flow5", "flow20", "sup5"):
+            return {"flow1": r.get("flow_main_1"), "flow5": r.get("flow_main_5"),
+                    "flow20": r.get("flow_main_20"),
+                    "sup5": r.get("flow_super_5")}.get(col)
+        if col == "lhb":
+            return r.get("lhb_net_20")
         return r.get(col) or ""
 
     def _apply_factor_result_sort(self):
@@ -5806,12 +6002,29 @@ class StockMonitorApp:
                 return val >= 0 if ma_filter.startswith("站上MA") else val < 0
             rows = [r for r in rows if ma_ok(r)]
         cat_keys = (("mom", "momentum"), ("trend", "trend"), ("vol", "volatility"),
-                    ("liq", "liquidity"), ("pattern", "pattern"), ("market", "market"),
+                    ("liq", "liquidity"), ("flow", "flow"), ("value", "value"),
+                    ("pattern", "pattern"), ("market", "market"),
                     ("ind", "indicator"))
 
         def cat_text(r, key):
             v = (r.get("cat_scores") or {}).get(key)
             return "--" if v is None else f"{v:.0f}"
+
+        def fpct(v):
+            return "--" if v is None else f"{v * 100:+.1f}%"
+
+        def fpersist(v):
+            return "--" if v is None else f"{v + 0.5:.0%}"
+
+        def lhb_text(r):
+            v = r.get("lhb_net_20")
+            if v is None:
+                return "--"
+            txt = f"{v:+.2f}%"
+            d = r.get("lhb_days_20")
+            if d is not None:
+                txt += f" {d * 20:.0f}天"
+            return txt
 
         adv_short = {"强候选": "★强候选", "候选": "候选", "谨慎候选": "谨慎",
                      "观察": "观察", "回避": "回避", "数据不足": "数据不足"}
@@ -5837,11 +6050,18 @@ class StockMonitorApp:
                 r.get("name") or "",
                 pf(r.get("price")),
                 fmt_pct(pct),
+                "--" if r.get("pe_ttm") is None else f"{r['pe_ttm']:.1f}",
+                "--" if r.get("pb_mrq") is None else f"{r['pb_mrq']:.2f}",
                 "--" if score is None else f"{score:.1f}",
                 r.get("ma_status") or "—",
                 "--" if r.get("vol_prev2") is None else f"{r['vol_prev2']:.2f}x",
                 adv_short.get(advice, advice),
                 r.get("evidence") or "—",
+                fpct(r.get("flow_main_1")),
+                fpct(r.get("flow_main_5")),
+                fpct(r.get("flow_main_20")),
+                fpct(r.get("flow_super_5")),
+                lhb_text(r),
             ) + tuple(cat_text(r, k) for _c, k in cat_keys) + (
                 r.get("top") or "—",
                 r.get("industry") or "—",
@@ -5855,10 +6075,12 @@ class StockMonitorApp:
         if not rows:
             messagebox.showinfo("导出", "当前没有因子选股结果，请先运行", parent=self.root)
             return
-        headers = ["排名", "代码", "名称", "市场", "现价", "涨跌幅%", "因子得分",
-                   "均线", "量/前2日", "次日建议", "模型证据", "动量", "趋势",
-                   "波动", "流动性", "形态", "市场分", "指标分", "主要贡献", "行业",
-                   "概念/板块", "数据日"]
+        headers = ["排名", "代码", "名称", "市场", "现价", "涨跌幅%", "PE", "PB", "因子得分",
+                   "均线", "量/前2日", "次日建议", "模型证据",
+                   "主力1日%", "主力5日%", "主力20日%", "超大单5日%",
+                   "龙虎榜净买占成交额%", "龙虎榜上榜天数20日",
+                   "动量", "趋势", "波动", "流动性", "资金流", "估值", "形态",
+                   "市场分", "指标分", "主要贡献", "行业", "概念/板块", "数据日"]
         mkt_label = {"a": "A股", "etf": "ETF", "us": "美股", "crypto": "加密"}
         data = []
         for r in sorted(rows, key=lambda x: x.get("score") or -1, reverse=True):
@@ -5866,12 +6088,20 @@ class StockMonitorApp:
             data.append([
                 r.get("rank"), r.get("code"), r.get("name"),
                 mkt_label.get(r.get("market"), r.get("market")),
-                r.get("price"), r.get("pct"), r.get("score"),
+                r.get("price"), r.get("pct"),
+                None if r.get("pe_ttm") is None else round(r["pe_ttm"], 2),
+                None if r.get("pb_mrq") is None else round(r["pb_mrq"], 2),
+                r.get("score"),
                 r.get("ma_status"), r.get("vol_prev2"),
                 r.get("advice"), r.get("evidence"),
+                *(None if r.get(k) is None else round(r[k] * 100, 2)
+                  for k in ("flow_main_1", "flow_main_5", "flow_main_20",
+                            "flow_super_5")),
+                None if r.get("lhb_net_20") is None else round(r["lhb_net_20"], 3),
+                None if r.get("lhb_days_20") is None else round(r["lhb_days_20"] * 20),
                 cat.get("momentum"), cat.get("trend"), cat.get("volatility"),
-                cat.get("liquidity"), cat.get("pattern"), cat.get("market"),
-                cat.get("indicator"),
+                cat.get("liquidity"), cat.get("flow"), cat.get("value"),
+                cat.get("pattern"), cat.get("market"), cat.get("indicator"),
                 r.get("top"), r.get("industry"), r.get("concepts_text"),
                 r.get("asof"),
             ])

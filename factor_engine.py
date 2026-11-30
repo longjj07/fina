@@ -23,7 +23,9 @@
 """
 
 import argparse
+import bisect
 import datetime
+import http.client
 import json
 import math
 import os
@@ -37,6 +39,11 @@ import urllib.parse
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    import cache_db
+except Exception:                       # 缓存层不可用时退回 JSON
+    cache_db = None
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 SINA_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://finance.sina.com.cn/"}
@@ -159,6 +166,430 @@ def fetch_a_style_map(limit=300):
     cached.update(out)
     _save_style_cache(cached)
     return cached
+
+
+# ---------------------------------------------------------------------------
+# 资金流: 东财主力资金(大单+超大单净额), A股/ETF/港股/美股通用
+# ---------------------------------------------------------------------------
+
+_FLOW_CACHE = None
+# 东财资金流熔断: 连续失败后暂停一段时间, 避免限流期间反复打爆接口
+_FLOW_STATE = {"fails": 0, "off_until": 0.0}
+_FLOW_BREAK_AFTER = 3
+_FLOW_BREAK_SECONDS = 120.0
+# 加密: Binance 日线主动买入占比 (taker buy / volume), 作为资金流代理
+_CRYPTO_TAKER = {}
+
+
+def _flow_mark_ok():
+    _FLOW_STATE["fails"] = 0
+
+
+def _flow_mark_fail():
+    _FLOW_STATE["fails"] += 1
+    if _FLOW_STATE["fails"] >= _FLOW_BREAK_AFTER:
+        _FLOW_STATE["off_until"] = time.time() + _FLOW_BREAK_SECONDS
+
+
+def _flow_open():
+    return time.time() >= _FLOW_STATE["off_until"]
+
+
+def _load_flow_cache():
+    global _FLOW_CACHE
+    if _FLOW_CACHE is not None:
+        return _FLOW_CACHE
+    cache = {}
+    if cache_db is not None:
+        for sym, ent in cache_db.load_all("flow").items():
+            data = ent.get("data")
+            if isinstance(data, dict) and data.get("rows"):
+                cache[sym] = {"ts": ent.get("ts") or data.get("ts") or 0,
+                              "rows": data["rows"]}
+    if not cache:
+        try:
+            with open(FLOW_CACHE_FILE, "r", encoding="utf-8") as f:
+                old = json.load(f)
+            for sym, ent in (old or {}).items():
+                if isinstance(ent, dict) and ent.get("rows"):
+                    cache[sym] = ent
+        except Exception:
+            pass
+    _FLOW_CACHE = cache
+    return cache
+
+
+def _save_flow_cache():
+    """资金流已按 symbol 增量写入 SQLite; 这里只清理过期行。"""
+    if cache_db is not None:
+        cache_db.prune("flow", 7 * 86400)
+
+
+def _us_flow_code(symbol):
+    code = str(symbol)[2:].upper() if str(symbol).startswith("us") else ""
+    for suf in (".OQ", ".N", ".A", ".O", ".PK", ".P"):
+        if code.endswith(suf):
+            code = code[:-len(suf)]
+            break
+    return code.replace("_", ".")
+
+
+def _resolve_us_markets(codes):
+    """用一次 ulist 请求同时试 105/106/107, 解析美股所属交易所。"""
+    if not _flow_open():
+        return
+    todo = [c for c in codes
+            if c and not _EM_US_MARKET.get(c)
+            and not _EM_US_MARKET.get(c.replace(".", "_"))]
+    if not todo:
+        return
+    secids = []
+    for c in todo:
+        base = c.replace(".", "_").replace("-", "_")
+        secids.extend(f"{m}.{base}" for m in (105, 106, 107))
+    for i in range(0, len(secids), 120):
+        try:
+            raw = _http(EM_ULIST_URL.format(secids=",".join(secids[i:i + 120])),
+                        UA, timeout=10)
+            rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+                    .get("diff") or [])
+            _flow_mark_ok()
+        except Exception:
+            _flow_mark_fail()
+            continue
+        for r in rows:
+            code = str(r.get("f12") or "").upper()
+            mkt = r.get("f13")
+            if code and mkt:
+                _EM_US_MARKET[code] = int(mkt)
+                _EM_US_MARKET[code.replace("_", ".")] = int(mkt)
+
+
+def flow_secid(symbol):
+    """symbol -> 东财 secid; 无法识别返回 None。"""
+    sym = str(symbol or "")
+    if sym.startswith("sh"):
+        return "1." + sym[2:]
+    if sym.startswith(("sz", "bj")):
+        return "0." + sym[2:]
+    if sym.startswith("hk"):
+        return "116." + sym[2:]
+    if sym.startswith("us"):
+        code = _us_flow_code(sym)
+        mkt = _EM_US_MARKET.get(code) or _EM_US_MARKET.get(code.replace(".", "_"))
+        if not mkt:
+            _resolve_us_markets([code])
+            mkt = _EM_US_MARKET.get(code) or _EM_US_MARKET.get(code.replace(".", "_"))
+        return f"{mkt}.{code.replace('.', '_')}" if mkt else None
+    return None
+
+
+def _parse_flow_rows(data):
+    rows = []
+    for line in (data or {}).get("klines") or []:
+        p = str(line).split(",")
+        if len(p) < 13:
+            continue
+        try:
+            rows.append({
+                "d": p[0],
+                "main": float(p[1] or 0),
+                "small": float(p[2] or 0),
+                "medium": float(p[3] or 0),
+                "large": float(p[4] or 0),
+                "super": float(p[5] or 0),
+                "main_pct": float(p[6] or 0),
+                "super_pct": float(p[10] or 0),
+                "close": float(p[11] or 0),
+                "pct": float(p[12] or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def fetch_flow_history(symbol, n=140, use_cache=True):
+    """单只标的资金流日线(旧->新); 缓存 FLOW_CACHE_TTL 秒。"""
+    cache = _load_flow_cache()
+    hit = cache.get(symbol)
+    if (use_cache and hit and hit.get("rows")
+            and time.time() - float(hit.get("ts") or 0) < FLOW_CACHE_TTL):
+        return hit["rows"]
+    secid = flow_secid(symbol)
+    if not secid or not _flow_open():
+        return []
+    try:
+        raw = _http(EM_FLOW_URL.format(secid=secid, n=n), UA, timeout=10)
+        rows = _parse_flow_rows(json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+        if rows:
+            _flow_mark_ok()
+        else:
+            _flow_mark_fail()
+    except Exception:
+        _flow_mark_fail()
+        rows = []
+    if rows:
+        ts = time.time()
+        cache[symbol] = {"ts": ts, "rows": rows}
+        if cache_db is not None:
+            cache_db.put("flow", symbol, {"ts": ts, "rows": rows}, ts=ts)
+    elif hit and hit.get("rows"):
+        return hit["rows"]
+    return rows
+
+
+def fetch_flow_histories(symbols, n=140, workers=8, use_cache=True,
+                         progress_cb=None, cancel_event=None):
+    """批量抓取资金流历史: {symbol: rows}。"""
+    symbols = [s for s in symbols if s]
+    out = {}
+    if not symbols:
+        return out
+    us = sorted({_us_flow_code(s) for s in symbols if str(s).startswith("us")})
+    if us:
+        _resolve_us_markets(us)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(fetch_flow_history, s, n, use_cache): s for s in symbols}
+        for i, fut in enumerate(as_completed(futs)):
+            sym = futs[fut]
+            try:
+                out[sym] = fut.result()
+            except Exception:
+                out[sym] = []
+            if progress_cb and (i % 10 == 0 or i + 1 == len(symbols)):
+                _emit(progress_cb, "flow", i + 1, len(symbols),
+                      f"资金流 {i + 1}/{len(symbols)}")
+            _check(cancel_event)
+    _save_flow_cache()
+    return out
+
+
+_LHB_MEM = {"ts": 0.0, "start": "", "by_symbol": {}}
+_LHB_TTL = 1800.0
+
+
+def _a_symbol(code):
+    code = str(code or "").strip()
+    if len(code) != 6 or not code.isdigit():
+        return None
+    if code.startswith("6"):
+        return "sh" + code
+    if code.startswith(("0", "3")):
+        return "sz" + code
+    if code.startswith(("4", "8", "92")):
+        return "bj" + code
+    if code.startswith("5"):
+        return "sh" + code
+    return "sz" + code
+
+
+def fetch_lhb_history(days=200, use_cache=True):
+    """龙虎榜机构专用席位历史: ({symbol: {date: {...}}}, 起始日)。
+
+    days 为交易日近似值; 按日历日 *1.7 取起点。数据按日增量缓存到 SQLite。
+    """
+    global _LHB_MEM
+    start = (datetime.date.today()
+             - datetime.timedelta(days=int(max(30, days) * 1.7))).isoformat()
+    now = time.time()
+    if (use_cache and _LHB_MEM["by_symbol"]
+            and now - _LHB_MEM["ts"] < _LHB_TTL
+            and _LHB_MEM["start"] <= start):
+        return _LHB_MEM["by_symbol"], _LHB_MEM["start"]
+    flt = urllib.parse.quote(f"(TRADE_DATE>='{start}')")
+    by_date = {}
+    page, pages = 1, 1
+    ok = False
+    while page <= pages and page <= 40:
+        try:
+            raw = _http(LHB_URL.format(page=page, flt=flt), UA, timeout=15)
+            data = (json.loads(raw.decode("utf-8", "replace")).get("result") or {})
+        except Exception:
+            break
+        pages = int(data.get("pages") or 1)
+        rows = data.get("data") or []
+        if not rows and page == 1:
+            ok = True                 # 区间内没有上榜记录也是有效结果
+            break
+        for r in rows:
+            code = str(r.get("SECURITY_CODE") or "").strip()
+            dt = str(r.get("TRADE_DATE") or "")[:10]
+            if not code or not dt:
+                continue
+            net = _to_float(r.get("NET_BUY_AMT"), 0.0) or 0.0
+            amt = _to_float(r.get("ACCUM_AMOUNT"), 0.0) or 0.0
+            e = by_date.setdefault(dt, {}).setdefault(
+                code, {"net": 0.0, "amount": 0.0,
+                       "buy_n": 0, "sell_n": 0})
+            # 同一股票/日可能有多条上榜原因; 取绝对值最大的净买, 避免重复累加
+            if abs(net) > abs(e["net"]):
+                e["net"] = net
+            e["amount"] = max(e["amount"], amt)
+            e["buy_n"] = max(e["buy_n"],
+                             int(_to_float(r.get("BUY_TIMES"), 0) or 0))
+            e["sell_n"] = max(e["sell_n"],
+                              int(_to_float(r.get("SELL_TIMES"), 0) or 0))
+        if page >= pages:
+            ok = True
+            break
+        page += 1
+    if not ok:
+        # 拉取失败: 用缓存里区间内的数据
+        by_date = {}
+        if cache_db is not None:
+            for dt, ent in cache_db.load_all("lhb").items():
+                if start <= dt:
+                    by_date[dt] = ent.get("data") or {}
+        if not by_date:
+            return {}, start
+    else:
+        if cache_db is not None:
+            cache_db.put_many("lhb", by_date)
+            cache_db.prune("lhb", 400 * 86400)
+    by_symbol = {}
+    for dt, m in by_date.items():
+        for code, e in m.items():
+            sym = _a_symbol(code)
+            if sym:
+                by_symbol.setdefault(sym, {})[dt] = e
+    _LHB_MEM = {"ts": now, "start": start, "by_symbol": by_symbol}
+    return by_symbol, start
+
+
+def lhb_rows_for(by_symbol, symbol):
+    m = by_symbol.get(symbol) or {}
+    return [{"d": d, **e} for d, e in sorted(m.items())]
+
+
+def lhb_snapshot(days=20):
+    """最近 N 个交易日机构龙虎榜汇总: {symbol: {net, days}}。"""
+    by_symbol, _start = fetch_lhb_history(days=max(60, days * 3))
+    all_dates = sorted({d for m in by_symbol.values() for d in m})[-days:]
+    window = set(all_dates)
+    out = {}
+    for sym, m in by_symbol.items():
+        ds = [d for d in m if d in window]
+        if not ds:
+            continue
+        out[sym] = {"net": sum(m[d]["net"] for d in ds), "days": len(ds)}
+    return out
+
+
+_VAL_MEM = {}
+_VAL_TTL = 6 * 3600.0
+
+
+def _val_code(symbol):
+    s = str(symbol or "")
+    if s[:2] in ("sh", "sz", "bj"):
+        return s[2:]
+    digits = "".join(ch for ch in s if ch.isdigit())
+    return digits[-6:] if len(digits) >= 6 else s
+
+
+def fetch_valuation_history(symbol, use_cache=True):
+    """东财每日估值: [{d, pe, pb, ps, cap}] 旧->新; 按 symbol 缓存。"""
+    code = _val_code(symbol)
+    if not code:
+        return []
+    hit = _VAL_MEM.get(code)
+    if use_cache and hit and time.time() - hit["ts"] < _VAL_TTL:
+        return hit["rows"]
+    if use_cache and cache_db is not None:
+        ent = cache_db.get("valuation", code)
+        if ent and time.time() - float(ent.get("ts") or 0) < _VAL_TTL:
+            rows = (ent.get("data") or {}).get("rows") or []
+            if rows:
+                _VAL_MEM[code] = {"ts": ent["ts"], "rows": rows}
+                return rows
+    flt = urllib.parse.quote(f'(SECURITY_CODE="{code}")')
+    try:
+        raw = _http(VAL_URL.format(flt=flt), UA, timeout=12)
+        data = ((json.loads(raw.decode("utf-8", "replace")).get("result") or {})
+                .get("data") or [])
+    except Exception:
+        return (hit or {}).get("rows") or []
+    rows = []
+    for r in data:
+        dt = str(r.get("TRADE_DATE") or "")[:10]
+        if not dt:
+            continue
+        rows.append({"d": dt,
+                     "pe": _to_float(r.get("PE_TTM")),
+                     "pb": _to_float(r.get("PB_MRQ")),
+                     "ps": _to_float(r.get("PS_TTM")),
+                     "cap": _to_float(r.get("NOTLIMITED_MARKETCAP_A"))})
+    rows.sort(key=lambda x: x["d"])
+    if rows:
+        ts = time.time()
+        _VAL_MEM[code] = {"ts": ts, "rows": rows}
+        if cache_db is not None:
+            cache_db.put("valuation", code, {"ts": ts, "rows": rows}, ts=ts)
+    return rows
+
+
+def fetch_valuations(symbols, workers=8, use_cache=True,
+                     progress_cb=None, cancel_event=None):
+    syms = [s for s in symbols if s]
+    out = {}
+    if not syms:
+        return out
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(fetch_valuation_history, s, use_cache): s
+                for s in syms}
+        for i, fut in enumerate(as_completed(futs)):
+            sym = futs[fut]
+            try:
+                out[sym] = fut.result()
+            except Exception:
+                out[sym] = []
+            if progress_cb and (i % 20 == 0 or i + 1 == len(syms)):
+                _emit(progress_cb, "value", i + 1, len(syms),
+                      f"估值 {i + 1}/{len(syms)}")
+            _check(cancel_event)
+    return out
+
+
+def fetch_flow_snapshot(symbols, chunk=50):
+    """批量实时主力净额/净占比: {symbol: {main, pct}}。"""
+    if not _flow_open():
+        return {}
+    symbols = [s for s in symbols if s]
+    us = sorted({_us_flow_code(s) for s in symbols if str(s).startswith("us")})
+    if us:
+        _resolve_us_markets(us)
+    sec_map = {}
+    for s in symbols:
+        sid = flow_secid(s)
+        if sid:
+            sec_map[s] = sid
+    if not sec_map:
+        return {}
+    ids = list(sec_map.values())
+    out = {}
+    for i in range(0, len(ids), chunk):
+        try:
+            raw = _http(EM_ULIST_URL.format(secids=",".join(ids[i:i + chunk])),
+                        UA, timeout=8)
+            rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+                    .get("diff") or [])
+            _flow_mark_ok()
+        except Exception:
+            _flow_mark_fail()
+            continue
+        by_code = {}
+        for r in rows:
+            code = str(r.get("f12") or "").upper()
+            if code:
+                by_code[code] = r
+                by_code[code.replace("_", ".")] = r
+        for sym, sid in sec_map.items():
+            code = sid.split(".", 1)[1].upper()
+            r = by_code.get(code) or by_code.get(code.replace("_", "."))
+            if r:
+                out[sym] = {"main": _to_float(r.get("f62")),
+                            "pct": _to_float(r.get("f184"))}
+    return out
 US_FALLBACK = [
     "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "AVGO", "AMD",
     "NFLX", "JPM", "V", "MA", "COST", "HD", "UNH", "XOM", "JNJ", "WMT", "PG",
@@ -178,6 +609,32 @@ INDUSTRY_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    "industry_cache.json")
 STYLE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "style_cache.json")
+FLOW_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "flow_cache.json")
+FLOW_CACHE_TTL = 1800.0
+FLOW_UT = "b2884a393a59ad64002292a3e90d46a5"
+# 东财资金流日线: 日期,主力,小单,中单,大单,超大单,主力%,小单%,中单%,大单%,超大单%,收盘,涨幅
+EM_FLOW_URL = ("https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?"
+               "secid={secid}&klt=101&lmt={n}&fields1=f1,f2,f3,f7"
+               "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65"
+               "&ut=" + FLOW_UT)
+# 批量快照: 一次请求可取 A股/港股/美股的 主力净额(f62) 与净占比(f184)
+EM_ULIST_URL = ("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
+                "&fields=f12,f13,f14,f62,f184&secids={secids}")
+# 龙虎榜机构专用席位买卖(按日批量): NET_BUY_AMT / ACCUM_AMOUNT
+LHB_URL = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
+           "reportName=RPT_ORGANIZATION_TRADE_DETAILS"
+           "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,NET_BUY_AMT,"
+           "BUY_AMT,SELL_AMT,BUY_TIMES,SELL_TIMES,ACCUM_AMOUNT"
+           "&pageSize=500&pageNumber={page}&sortColumns=TRADE_DATE&sortTypes=-1"
+           "&filter={flt}")
+# 每日估值: PE_TTM / PB_MRQ / PS_TTM / 流通市值
+VAL_URL = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
+           "reportName=RPT_VALUEANALYSIS_DET"
+           "&columns=SECURITY_CODE,TRADE_DATE,PE_TTM,PB_MRQ,PS_TTM,"
+           "NOTLIMITED_MARKETCAP_A"
+           "&pageSize=500&pageNumber=1&sortColumns=TRADE_DATE&sortTypes=-1"
+           "&filter={flt}")
 CACHE_VERSION = 1
 CACHE_TTL = 1800.0
 MISS_TTL = 600.0
@@ -195,6 +652,8 @@ CATEGORIES = (
     ("trend", "趋势"),
     ("volatility", "波动"),
     ("liquidity", "流动性"),
+    ("flow", "资金流"),
+    ("value", "估值"),
     ("pattern", "形态"),
     ("market", "市场"),
     ("indicator", "技术指标"),
@@ -271,6 +730,23 @@ FACTOR_DEFS = {
     "ma_fresh": ("均线信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
     "vol_ma_cross": ("量均线5/20", "indicator", "MA5(V)/MA20(V)-1"),
     "vol_fresh": ("量能信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
+    # 资金流(东财主力资金: 大单+超大单净额; A股/ETF/港股/美股通用)
+    "flow_main_1": ("主力净占比1日", "flow", "主力净流入/成交额"),
+    "flow_main_5": ("主力净占比5日", "flow", "5日主力净占比均值"),
+    "flow_main_20": ("主力净占比20日", "flow", "20日主力净占比均值"),
+    "flow_super_5": ("超大单净占比5日", "flow", "5日超大单净占比均值"),
+    "flow_persist_10": ("主力流入持续性", "flow", "10日主力净流入为正天数占比-0.5"),
+    "flow_accel": ("主力资金加速", "flow", "3日均值-10日均值"),
+    "flow_divergence": ("资金价格背离", "flow", "5日主力净占比×(5日跌?+1:-1)"),
+    "flow_corr_20": ("资金收益相关", "flow", "20日主力净额与日收益相关系数"),
+    "lhb_net_20": ("机构龙虎榜净买20日", "flow", "20日机构席位净买入/成交额"),
+    "lhb_days_20": ("机构龙虎榜上榜20日", "flow", "20日上榜天数/20"),
+    # 估值(A股, 东财每日估值)
+    "ep_ttm": ("盈利收益率EP", "value", "1/PE_TTM"),
+    "bp_mrq": ("账面市值比BP", "value", "1/PB_MRQ"),
+    "sp_ttm": ("营收市值比SP", "value", "1/PS_TTM"),
+    "ep_chg_20": ("EP变化20日", "value", "EP较20日前变化"),
+    "pb_pct_120": ("PB历史分位", "value", "PB在近120日分位-0.5"),
 }
 FACTOR_KEYS = tuple(FACTOR_DEFS)
 
@@ -281,6 +757,8 @@ _CATEGORY_PRIOR = {
     "trend": (1, "趋势跟随：价格相对均线走强视为趋势延续"),
     "volatility": (-1, "低波动异象：波动越低，风险调整后收益更稳"),
     "liquidity": (0, "量能/流动性：方向依赖市场环境，不设先验"),
+    "flow": (1, "资金流：主力/超大单净流入代表大资金吸筹"),
+    "value": (1, "估值：低估值/高盈利收益率长期占优"),
     "pattern": (1, "形态强度：收盘位置高、上涨天数多代表承接强"),
     "market": (0, "市场暴露：Beta/相关性方向随行情切换"),
     "indicator": (0, "技术指标：交叉/超买超卖方向随周期变化"),
@@ -327,6 +805,21 @@ FACTOR_PRIOR.update({
     "close_pos_5": (1, "收盘靠近当日高点代表尾盘强势"),
     "close_pos_20": (1, "20日收盘位置高代表承接强"),
     "pos_day_ratio_20": (1, "上涨天数多代表趋势延续"),
+    "flow_main_1": (1, "当日主力资金净流入代表大单吸筹"),
+    "flow_main_5": (1, "5日主力资金持续净流入"),
+    "flow_main_20": (1, "20日主力资金持续净流入"),
+    "flow_super_5": (1, "超大单净流入代表机构级资金"),
+    "flow_persist_10": (1, "资金流入天数占比高代表持续吸筹"),
+    "flow_accel": (1, "资金流入加速代表增量资金进场"),
+    "flow_divergence": (1, "资金流入而价格未涨, 视为吸筹背离"),
+    "flow_corr_20": (0, "资金与收益相关性: 既可能推动也可能追随, 不设先验"),
+    "lhb_net_20": (1, "机构专用席位龙虎榜净买入代表机构资金进场"),
+    "lhb_days_20": (1, "机构上榜天数多代表资金持续关注"),
+    "ep_ttm": (1, "盈利收益率高(低PE)的股票长期收益更好"),
+    "bp_mrq": (1, "账面市值比高(低PB)的价值效应"),
+    "sp_ttm": (1, "营收市值比高(低PS)的价值效应"),
+    "ep_chg_20": (1, "盈利收益率改善代表估值消化或盈利上修"),
+    "pb_pct_120": (-1, "PB处于历史高位代表估值偏贵, 未来收益偏低"),
 })
 
 
@@ -378,10 +871,57 @@ def _is_domestic(url):
     return any(host == h or host.endswith("." + h) for h in _DOMESTIC_HOSTS)
 
 
+_TLS = threading.local()
+
+
+def _keepalive_get(url, headers, timeout=10):
+    """线程本地 HTTPS 长连接 GET; 任何异常由调用方回退 urllib。"""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("keepalive only for https")
+    key = (u.hostname, u.port or 443)
+    pool = getattr(_TLS, "pool", None)
+    if pool is None:
+        pool = {}
+        _TLS.pool = pool
+    conn = pool.get(key)
+    if conn is None:
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443,
+                                           timeout=timeout)
+        pool[key] = conn
+    path = (u.path or "/") + (("?" + u.query) if u.query else "")
+    try:
+        conn.request("GET", path, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        status, reason, rh, will_close = resp.status, resp.reason, resp.headers, resp.will_close
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        pool.pop(key, None)
+        raise
+    if will_close:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        pool.pop(key, None)
+    if status >= 300:
+        raise urllib.error.HTTPError(url, status, reason, rh, None)
+    return data
+
+
 def _http(url, headers, timeout=10):
     global _DIRECT_OPENER
     req = urllib.request.Request(url, headers=headers)
     if _is_domestic(url) or not _proxy_usable():
+        # 国内直连: 优先复用 TLS 连接, 失败再回退 urllib
+        try:
+            return _keepalive_get(url, headers, timeout)
+        except Exception:
+            pass
         if _DIRECT_OPENER is None:
             _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
@@ -713,9 +1253,22 @@ def _fetch_crypto_bars_src(pair, n=320):
             if None in (o, c, h, l) or c <= 0:
                 continue
             rows.append((date, o, c, h, l, v))
+            # k[9]=主动买入成交量; 用买卖盘主动成交差作为加密资金流代理
+            if len(k) > 9 and v:
+                tb = _to_float(k[9])
+                if tb is not None:
+                    _CRYPTO_TAKER.setdefault(pair, {})[date] = max(
+                        0.0, min(1.0, tb / v))
         rows = [r for r in rows if r[0] <= today]
         if rows and rows[-1][0] == today:
             rows = rows[:-1]
+        frows = _crypto_flow_rows(pair, rows)
+        if frows:
+            sym = "cr" + pair
+            ent = {"ts": time.time(), "rows": frows}
+            _load_flow_cache()[sym] = ent
+            if cache_db is not None:
+                cache_db.put("flow", sym, ent)
         if rows:
             return rows, "binance"
     except Exception:
@@ -745,6 +1298,21 @@ def _fetch_crypto_bars_src(pair, n=320):
 
 def fetch_crypto_bars(pair, n=320):
     return _fetch_crypto_bars_src(pair, n)[0]
+
+
+def _crypto_flow_rows(pair, bars):
+    """把 Binance 主动买入占比转成与股票资金流同构的行。"""
+    tmap = _CRYPTO_TAKER.get(pair) or {}
+    out = []
+    for date, _o, c, _h, _l, v in bars:
+        r = tmap.get(date)
+        if r is None or not v or not c:
+            continue
+        net = (2.0 * r - 1.0)
+        pct = net * 100.0
+        out.append({"d": date, "main": net * v * c, "super": net * v * c,
+                    "main_pct": pct, "super_pct": pct, "close": c, "pct": 0.0})
+    return out
 
 
 def _us_money(v):
@@ -1169,23 +1737,40 @@ def fetch_index_bars(n=320):
 
 
 def _load_cache(path=CACHE_FILE):
+    if cache_db is not None:
+        bars = {k: v["data"] for k, v in cache_db.load_all("factor_bars").items()
+                if isinstance(v.get("data"), dict) and v["data"].get("rows")}
+        miss = {k: float(v["data"]) for k, v in
+                cache_db.load_all("factor_miss").items()
+                if isinstance(v.get("data"), (int, float))}
+        if bars or miss:
+            return {"bars": bars, "miss": miss}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if data.get("_version") != CACHE_VERSION:
             return {"bars": {}, "miss": {}}
-        return {"bars": data.get("bars") or {}, "miss": data.get("miss") or {}}
+        cache = {"bars": data.get("bars") or {}, "miss": data.get("miss") or {}}
+        if cache_db is not None and cache["bars"]:
+            _save_cache(cache, path)        # 旧 JSON 一次性导入 SQLite
+        return cache
     except Exception:
         return {"bars": {}, "miss": {}}
 
 
 def _save_cache(cache, path=CACHE_FILE):
+    cutoff = time.time() - 7 * 86400
+    bars = {k: v for k, v in (cache.get("bars") or {}).items()
+            if (_to_float(v.get("ts"), 0) or 0) >= cutoff}
+    miss = {k: ts for k, ts in (cache.get("miss") or {}).items()
+            if (_to_float(ts, 0) or 0) >= cutoff}
+    if cache_db is not None:
+        cache_db.put_many("factor_bars", bars)
+        cache_db.put_many("factor_miss", miss)
+        cache_db.prune("factor_bars", 7 * 86400)
+        cache_db.prune("factor_miss", 7 * 86400)
+        return
     try:
-        cutoff = time.time() - 7 * 86400
-        bars = {k: v for k, v in (cache.get("bars") or {}).items()
-                if (_to_float(v.get("ts"), 0) or 0) >= cutoff}
-        miss = {k: ts for k, ts in (cache.get("miss") or {}).items()
-                if (_to_float(ts, 0) or 0) >= cutoff}
         payload = {
             "_version": CACHE_VERSION,
             "_saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1487,9 +2072,49 @@ def _roll_corr(xs, ys, k):
     return out
 
 
+def _roll_pct_rank(xs, k):
+    """当前值在最近 k 个有效值中的分位(0~1)。"""
+    out = [None] * len(xs)
+    win = []
+    for i, x in enumerate(xs):
+        if x is not None:
+            bisect.insort(win, x)
+        if i >= k:
+            y = xs[i - k]
+            if y is not None:
+                j = bisect.bisect_left(win, y)
+                if j < len(win):
+                    win.pop(j)
+        if x is not None and len(win) > 1:
+            j = bisect.bisect_left(win, x)
+            out[i] = j / float(len(win) - 1)
+    return out
+
+
 def _roll_mean(xs, k):
     stats = _roll_mean_std(xs, k)
     return [None if s is None else s[1] for s in stats]
+
+
+def _roll_sum(xs, k):
+    """滑窗求和; 窗口内有 None 时返回 None。"""
+    out = [None] * len(xs)
+    total = 0.0
+    bad = 0
+    for i, x in enumerate(xs):
+        if x is None:
+            bad += 1
+        else:
+            total += x
+        if i >= k:
+            y = xs[i - k]
+            if y is None:
+                bad -= 1
+            else:
+                total -= y
+        if i >= k - 1 and bad == 0:
+            out[i] = total
+    return out
 
 
 def _ema_series(xs, n):
@@ -1737,7 +2362,9 @@ def _roll_beta(xs, ys, k):
     return out
 
 
-def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date):
+def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
+                           flow_rows=None, lhb_rows=None, lhb_start=None,
+                           val_rows=None):
     """返回 {date: {factor_key: value}}, 只使用当日及以前的数据。
     滑窗统计使用前缀和 O(1)/日, 避免逐日重新扫描窗口。"""
     n = len(bars)
@@ -1797,6 +2424,61 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date):
                               else ma5_[i] - ma20_[i] for i in range(n)])
     vol_fresh_ = _cross_fresh([None if vma5_[i] is None or vma20_[i] is None
                                else vma5_[i] - vma20_[i] for i in range(n)])
+    # 资金流序列(按交易日对齐; 无数据的日期为 None)
+    fmap = {}
+    for row in flow_rows or []:
+        dt = str(row.get("d") or "")[:10]
+        if dt:
+            fmap[dt] = row
+    fmain = [(_to_float((fmap.get(x) or {}).get("main_pct"))) for x in d]
+    fsuper = [(_to_float((fmap.get(x) or {}).get("super_pct"))) for x in d]
+    fnet = [(_to_float((fmap.get(x) or {}).get("main"))) for x in d]
+    fmain3_ = _roll_mean(fmain, 3)
+    fmain5_ = _roll_mean(fmain, 5)
+    fmain10_ = _roll_mean(fmain, 10)
+    fmain20_ = _roll_mean(fmain, 20)
+    fsuper5_ = _roll_mean(fsuper, 5)
+    fpersist_ = _roll_mean([None if x is None else (1.0 if x > 0 else 0.0)
+                            for x in fnet], 10)
+    fcorr_ = _roll_corr(fnet, r, 20)
+    # 龙虎榜机构席位(无上榜记录按 0 处理; 数据起点之前为 None)
+    if lhb_rows is not None:
+        lmap = {row.get("d"): row for row in lhb_rows}
+        lnet, lamt, lday = [], [], []
+        for x in d:
+            if lhb_start and x < lhb_start:
+                lnet.append(None)
+                lamt.append(None)
+                lday.append(None)
+                continue
+            e = lmap.get(x)
+            lnet.append(float(e.get("net") or 0.0) if e else 0.0)
+            lamt.append(float(e.get("amount") or 0.0) if e else 0.0)
+            lday.append(1.0 if e else 0.0)
+        lnet20_ = _roll_sum(lnet, 20)
+        lamt20_ = _roll_sum(lamt, 20)
+        lday20_ = _roll_sum(lday, 20)
+    else:
+        lnet20_ = lamt20_ = lday20_ = [None] * n
+    # 估值序列(日频)
+    if val_rows is not None:
+        vmap = {row.get("d"): row for row in val_rows}
+        epv, bpv, spv, pbraw = [], [], [], []
+        for x in d:
+            vr = vmap.get(x) or {}
+            pe, pb, ps = vr.get("pe"), vr.get("pb"), vr.get("ps")
+            epv.append(1.0 / pe if pe and pe > 0 else None)
+            bpv.append(1.0 / pb if pb and pb > 0 else None)
+            spv.append(1.0 / ps if ps and ps > 0 else None)
+            pbraw.append(pb if pb and pb > 0 else None)
+        epchg_ = [None] * n
+        for i in range(20, n):
+            if epv[i] is not None and epv[i - 20] is not None:
+                epchg_[i] = epv[i] - epv[i - 20]
+        pbpct_ = _roll_pct_rank(pbraw, 120)
+    else:
+        epv = bpv = spv = [None] * n
+        epchg_ = pbpct_ = [None] * n
     out = {}
 
     for i in range(60, n):
@@ -1917,6 +2599,42 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date):
             if vol_fresh_[i] is not None:
                 f["vol_fresh"] = vol_fresh_[i]
 
+        # 资金流(主力=大单+超大单; 东财口径)
+        if fmain[i] is not None:
+            f["flow_main_1"] = fmain[i] / 100.0
+        if fmain5_[i] is not None:
+            f["flow_main_5"] = fmain5_[i] / 100.0
+        if fmain20_[i] is not None:
+            f["flow_main_20"] = fmain20_[i] / 100.0
+        if fsuper5_[i] is not None:
+            f["flow_super_5"] = fsuper5_[i] / 100.0
+        if fpersist_[i] is not None:
+            f["flow_persist_10"] = fpersist_[i] - 0.5
+        if fmain3_[i] is not None and fmain10_[i] is not None:
+            f["flow_accel"] = (fmain3_[i] - fmain10_[i]) / 100.0
+        if fmain5_[i] is not None and i >= 5 and c[i - 5] > 0:
+            r5 = base / c[i - 5] - 1.0
+            f["flow_divergence"] = (fmain5_[i] / 100.0) * (1.0 if r5 <= 0 else -1.0)
+        if fcorr_[i] is not None:
+            f["flow_corr_20"] = fcorr_[i]
+        if lnet20_[i] is not None:
+            if lamt20_[i] and lamt20_[i] > 0:
+                f["lhb_net_20"] = 100.0 * lnet20_[i] / lamt20_[i]
+            else:
+                f["lhb_net_20"] = 0.0
+        if lday20_[i] is not None:
+            f["lhb_days_20"] = lday20_[i] / 20.0
+        if epv[i] is not None:
+            f["ep_ttm"] = epv[i]
+        if bpv[i] is not None:
+            f["bp_mrq"] = bpv[i]
+        if spv[i] is not None:
+            f["sp_ttm"] = spv[i]
+        if epchg_[i] is not None:
+            f["ep_chg_20"] = epchg_[i]
+        if pbpct_[i] is not None:
+            f["pb_pct_120"] = pbpct_[i] - 0.5
+
         out[d[i]] = {k: v for k, v in f.items()
                      if v is not None and math.isfinite(v)}
     return out
@@ -1959,7 +2677,8 @@ class Panel:
 def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
                 entry_lag=1, return_mode="open_to_close",
                 progress_cb=None, cancel_event=None, size_map=None,
-                industry_map=None):
+                industry_map=None, flow_map=None, lhb_map=None,
+                lhb_start=None, val_map=None):
     index_ret, index_ret20 = _index_maps(index_bars)
     if index_bars:
         all_dates = sorted({b[0] for b in index_bars})
@@ -1979,7 +2698,14 @@ def build_panel(bars_by_symbol, index_bars, lookback=250, horizon=1,
     for si, sym in enumerate(symbols):
         _check(cancel_event)
         bars = bars_by_symbol[sym]
-        series = compute_symbol_factors(bars, index_ret, index_ret20)
+        series = compute_symbol_factors(
+            bars, index_ret, index_ret20,
+            (flow_map or {}).get(sym),
+            (lambda e: None if e is None else
+             ([{"d": dt, **v} for dt, v in sorted(e.items())]
+              if isinstance(e, dict) else e))((lhb_map or {}).get(sym)),
+            lhb_start,
+            (val_map or {}).get(sym))
         by_date = {b[0]: b for b in bars}
         base_cap = (size_map or {}).get(sym)
         last_close = bars[-1][2] if bars else None
@@ -2350,10 +3076,30 @@ def _segment_stability(st, date_indices, blocks=3, min_blocks=2, min_ic=0.005):
     return agree / float(blocks), agree >= min_blocks
 
 
+def _rank_turnover(panel, key, dates, S):
+    """因子横截面分位的日均换手(0~1); 越低越稳定。"""
+    ranks = panel.ranks.get(key)
+    if ranks is None:
+        return 0.0
+    vals = []
+    for j in range(1, len(dates)):
+        o0, o1 = dates[j - 1] * S, dates[j] * S
+        tot = 0.0
+        n = 0
+        for si in range(S):
+            a, b = ranks[o0 + si], ranks[o1 + si]
+            if math.isfinite(a) and math.isfinite(b):
+                tot += abs(a - b)
+                n += 1
+        if n >= 10:
+            vals.append(tot / n)
+    return _mean(vals) or 0.0
+
+
 def _greedy_select(panel, eligible, dates, S, max_factors=8,
-                   min_gain=0.0015):
+                   min_gain=0.0015, turnover_penalty=0.01):
     """按组合 RankIC 增量做前向贪心选择: 只保留真正提升组合 IC 的因子。
-    与按单因子 ICIR 排序相比, 能自动剔除"单独有效但与其他因子重复"的噪声。"""
+    目标 = 组合 RankIC - 惩罚×因子换手, 避免选出高频翻转的高成本因子。"""
     if not eligible or not dates:
         return []
     ranks = panel.ranks
@@ -2393,14 +3139,30 @@ def _greedy_select(panel, eligible, dates, S, max_factors=8,
     selected = []
     best_ic = 0.0
     remaining = list(eligible)
+    turn = {c[0]: _rank_turnover(panel, c[0], dates, S) for c in eligible}
     while remaining and len(selected) < max_factors:
         best = None
         best_val = best_ic
         for cand in remaining:
             ic = comp_ic(selected + [cand])
-            if ic is not None and ic > best_val + min_gain:
-                best_val, best = ic, cand
+            if ic is None:
+                continue
+            adj = ic - turnover_penalty * turn.get(cand[0], 0.0)
+            if adj > best_val + min_gain:
+                best_val, best = adj, cand
         if best is None:
+            if not selected:
+                # 至少保留一个正增量因子, 避免整轮无候选
+                cands = []
+                for cand in remaining:
+                    ic = comp_ic([cand])
+                    if ic is None:
+                        continue
+                    adj = ic - turnover_penalty * turn.get(cand[0], 0.0)
+                    if adj > 0:
+                        cands.append((adj, cand))
+                if cands:
+                    selected.append(max(cands, key=lambda x: x[0])[1])
             break
         selected.append(best)
         remaining.remove(best)
@@ -2408,16 +3170,41 @@ def _greedy_select(panel, eligible, dates, S, max_factors=8,
     return selected
 
 
+def _bh_qvalues(stats):
+    """Benjamini-Hochberg FDR 校正: {key: q}。t 值用正态近似转双侧 p。"""
+    ps = {}
+    for key, st in stats.items():
+        t = st.get("t")
+        if t is None or not math.isfinite(t):
+            continue
+        ps[key] = math.erfc(abs(t) / math.sqrt(2.0))
+    m = len(ps)
+    if not m:
+        return {}
+    ordered = sorted(ps.items(), key=lambda kv: kv[1])
+    q = {}
+    prev = 1.0
+    for rank in range(m, 0, -1):
+        key, p = ordered[rank - 1]
+        val = min(prev, p * m / rank)
+        q[key] = min(1.0, val)
+        prev = q[key]
+    return q
+
+
 def select_weights(panel, stats, date_indices, min_coverage=0.5,
                    min_abs_ic=0.01, min_t=None, min_consistency=0.55,
-                   corr_cap=0.85, sign_map=None, cancel_event=None):
+                   corr_cap=0.85, sign_map=None, cancel_event=None,
+                   use_fdr=True, fdr_q=0.20, cluster_corr=0.80):
     S = len(panel.symbols)
     # 5 日周期 + 短回看时有效 IC 日期天然较少, 门槛随之放宽, 但不低于 8 天
     min_dates = min(20, max(8, len(date_indices) // 2))
     # 42 个因子同时检验, 样本越长越应提高 t 门槛以控制假阳性
     t_gate = min_t if min_t is not None else (2.0 if len(date_indices) >= 60 else 1.5)
 
-    def collect(gate):
+    qv = _bh_qvalues(stats) if use_fdr else {}
+
+    def collect(gate, require_fdr=False):
         elig = []
         rs = {}
         for key, st in stats.items():
@@ -2428,7 +3215,8 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
             ref_icir = st["ew_icir"] if st.get("ew_icir") is not None else st["icir"]
             if st["n_dates"] < min_dates:
                 why = "有效IC天数不足"
-            elif st["coverage"] < min_coverage:
+            elif st["coverage"] < (0.30 if FACTOR_DEFS[key][1] == "flow"
+                                   else min_coverage):
                 why = "覆盖率不足"
             elif ref_mean is None:
                 why = "无有效IC"
@@ -2436,6 +3224,8 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
                 why = "|IC|过低"
             elif st["t"] is None or abs(st["t"]) < gate:
                 why = "t值不显著"
+            elif require_fdr and qv.get(key, 1.0) > fdr_q:
+                why = "FDR不显著"
             elif st["consistency"] is None or st["consistency"] < min_consistency:
                 why = "方向不稳定"
             elif (st.get("recent_mean_ic") is not None and ref_mean is not None
@@ -2478,14 +3268,36 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
     # 严格门槛下没有足够因子时逐级放宽, 保证模型不会因一次检验而完全空仓
     eligible, reasons = [], {}
     used_gate = t_gate
-    for gate in (t_gate, 1.5, 1.2):
-        eligible, reasons = collect(gate)
+    used_fdr = False
+    attempts = ([(t_gate, True), (t_gate, False), (1.5, False), (1.2, False)]
+                if use_fdr else
+                [(t_gate, False), (1.5, False), (1.2, False)])
+    for gate, req in attempts:
+        eligible, reasons = collect(gate, req)
         used_gate = gate
+        used_fdr = req
         if len(eligible) >= 2:
             break
 
     sample_dates = date_indices[::max(1, len(date_indices) // 12)] or date_indices
     build_rank_panel(panel)
+
+    # 相关性聚类: 同一簇只保留强度最高的因子, 减少 MACD/KDJ/RSI 等同源冗余
+    if eligible and cluster_corr and cluster_corr > 0:
+        pruned = []
+        for cand in eligible:
+            key = cand[0]
+            dup = None
+            for keep in pruned:
+                c = _rank_series_corr(panel, key, keep[0], sample_dates, S)
+                if c is not None and abs(c) >= cluster_corr:
+                    dup = keep[0]
+                    break
+            if dup:
+                reasons[key] = f"与{dup}高度相关"
+                continue
+            pruned.append(cand)
+        eligible = pruned
 
     # 前向贪心: 只看对组合 RankIC 有增量贡献的因子, 避免"单因子显著但冗余"
     selected = _greedy_select(panel, eligible, sample_dates, S, max_factors=8)
@@ -2503,7 +3315,8 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
         adj = strength / math.sqrt(1.0 + corr_load)
         kept.append((key, sign, adj))
         meta[key] = {"sign": sign, "strength": strength,
-                     "adj_strength": adj, "corr_load": corr_load}
+                     "adj_strength": adj, "corr_load": corr_load,
+                     "turnover": _rank_turnover(panel, key, sample_dates, S)}
 
     total = sum(x[2] for x in kept)
     weights = {}
@@ -2519,6 +3332,11 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
             meta[key]["reason"] = "入选"
     meta["__gate__"] = used_gate
     meta["__gate_requested__"] = t_gate
+    meta["__fdr__"] = used_fdr
+    meta["__fdr_q__"] = fdr_q
+    for key, mv in meta.items():
+        if not key.startswith("__") and isinstance(mv, dict):
+            mv["fdr"] = qv.get(key)
     return weights, meta
 
 
@@ -2644,7 +3462,7 @@ def _simulate_topk(panel, weights, date_indices, top_k=20, horizon=1,
 
 
 def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
-                 exclude_limit=True, **weight_kwargs):
+                 exclude_limit=True, embargo=None, **weight_kwargs):
     n = len(ic_dates)
     if n < 20:
         return {"weights": {}, "selected": {}, "sign_map": {},
@@ -2654,8 +3472,10 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 "train_dates": 0, "test_dates": 0,
                 "folds": [], "oos_folds": _summarize_ic_values([], 0),
                 "note": "有效IC日期不足，无法做样本外检验"}
-    cut = max(10, int(n * split))
-    train_dates = ic_dates[:cut]
+    # 前向收益跨 h 日, 训练/测试之间留出重叠窗口, 避免信息泄漏
+    emb = max(0, int(horizon if embargo is None else embargo))
+    cut = max(10 + emb, int(n * split))
+    train_dates = ic_dates[:max(10, cut - emb)]
     test_dates = ic_dates[cut:]
     train_stats = summarize_ic(_subset_ic_stats(stats, set(train_dates)),
                                len(train_dates), len(panel.symbols))
@@ -2683,6 +3503,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 "portfolio": _simulate_topk(panel, {}, [], top_k=top_k, horizon=horizon),
                 "train_dates": len(train_dates), "test_dates": len(test_dates),
                 "folds": [], "oos_folds": _summarize_ic_values([], 0),
+                "embargo": emb,
                 "note": "训练集没有因子通过筛选，样本外无法评价"}
     oos = _eval_weights(panel, test_dates, weights)
     eq = {k: (1.0 if w > 0 else -1.0) / len(weights) for k, w in weights.items()}
@@ -2698,7 +3519,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
         for f in range(3):
             lo = int(n * (0.5 + f / 6.0))
             hi = int(n * (0.5 + (f + 1) / 6.0)) if f < 2 else n
-            tr, te = ic_dates[:lo], ic_dates[lo:hi]
+            tr, te = ic_dates[:max(0, lo - emb)], ic_dates[lo:hi]
             if len(tr) < 10 or len(te) < 5:
                 continue
             tr_stats = summarize_ic(_subset_ic_stats(stats, set(tr)),
@@ -2716,6 +3537,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
             "oos": oos, "equal_oos": equal_oos, "portfolio": portfolio,
             "train_dates": len(train_dates), "test_dates": len(test_dates),
             "folds": folds, "oos_folds": oos_folds, "fallback": fallback,
+            "embargo": emb,
             "note": "训练段无因子, 用全样本权重做样本外诊断(偏乐观)" if fallback else ""}
 
 
@@ -2823,6 +3645,16 @@ def score_latest(panel, weights, universe_rows, threshold=None,
         if exclude_limit_up and pct is not None and pct >= _price_limit(sym) - 0.05:
             continue
         vol20 = panel.values["realvol_20"][off + si]
+        flow_latest = {}
+        for key in ("flow_main_1", "flow_main_5", "flow_main_20",
+                    "flow_super_5", "flow_persist_10", "flow_accel",
+                    "lhb_net_20", "lhb_days_20",
+                    "ep_ttm", "bp_mrq", "sp_ttm", "ep_chg_20", "pb_pct_120"):
+            arr = panel.values.get(key)
+            if arr is not None:
+                x = arr[off + si]
+                if math.isfinite(x):
+                    flow_latest[key] = x
         rows.append({
             "code": u.get("code") or sym[2:],
             "name": u.get("name") or "",
@@ -2843,6 +3675,23 @@ def score_latest(panel, weights, universe_rows, threshold=None,
             "vol20": vol20 if math.isfinite(vol20) else None,
             "asof": panel.dates[di],
             "industry": u.get("industry") or u.get("sector") or "…",
+            "flow_main_1": flow_latest.get("flow_main_1"),
+            "flow_main_5": flow_latest.get("flow_main_5"),
+            "flow_main_20": flow_latest.get("flow_main_20"),
+            "flow_super_5": flow_latest.get("flow_super_5"),
+            "flow_persist_10": flow_latest.get("flow_persist_10"),
+            "flow_accel": flow_latest.get("flow_accel"),
+            "lhb_net_20": flow_latest.get("lhb_net_20"),
+            "lhb_days_20": flow_latest.get("lhb_days_20"),
+            "ep_ttm": flow_latest.get("ep_ttm"),
+            "bp_mrq": flow_latest.get("bp_mrq"),
+            "sp_ttm": flow_latest.get("sp_ttm"),
+            "ep_chg_20": flow_latest.get("ep_chg_20"),
+            "pb_pct_120": flow_latest.get("pb_pct_120"),
+            "pe_ttm": ((1.0 / flow_latest["ep_ttm"])
+                       if flow_latest.get("ep_ttm") else u.get("pe")),
+            "pb_mrq": ((1.0 / flow_latest["bp_mrq"])
+                       if flow_latest.get("bp_mrq") else u.get("pb")),
         })
     rows.sort(key=lambda r: r.get("_comp") or -1e18, reverse=True)
     # 合成值映射为横截面分位得分(0~100): 阈值 85/95 才有明确统计含义
@@ -2945,6 +3794,7 @@ def _empty_factor_row(key):
         "recent_ic": None, "win_rate": None, "ew_icir": None,
         "sign": 0, "weight": 0.0, "status": "无数据", "n_dates": 0,
         "logic": "无先验", "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
+        "turnover": None, "fdr": None,
     }
 
 
@@ -3052,12 +3902,45 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         index_bars = fetch_us_index_bars(bars_n)
     else:
         index_bars = fetch_index_bars(bars_n)
+    flow_map = {}
+    if market in ("a", "all", "us"):
+        _emit(progress_cb, "flow", 0, len(bars_by_symbol), "抓取主力资金流...")
+        flow_map = fetch_flow_histories(
+            list(bars_by_symbol), n=max(80, int(lookback) + 30),
+            workers=max(6, int(workers)), use_cache=use_cache,
+            progress_cb=progress_cb, cancel_event=cancel_event)
+    elif market == "crypto":
+        # 加密没有"主力单", 用 Binance 主动买入占比作为资金流代理(已在抓K时生成)
+        fc = _load_flow_cache()
+        for sym in bars_by_symbol:
+            ent = fc.get(sym)
+            if ent and ent.get("rows"):
+                flow_map[sym] = ent["rows"]
+    # 龙虎榜机构席位(仅 A股/ETF 池)
+    lhb_map, lhb_start = {}, None
+    if market in ("a", "all"):
+        _emit(progress_cb, "flow", 0, 1, "抓取龙虎榜机构席位...")
+        try:
+            lhb_map, lhb_start = fetch_lhb_history(
+                days=max(90, int(lookback) + 40), use_cache=use_cache)
+        except Exception:
+            lhb_map, lhb_start = {}, None
+    # 估值历史(仅 A股; ETF/美股/加密无 PE/PB 日频序列)
+    val_map = {}
+    if market in ("a", "all"):
+        stocks_only = [s for s in bars_by_symbol if not _is_etf_symbol(s)]
+        _emit(progress_cb, "value", 0, len(stocks_only), "抓取估值历史...")
+        val_map = fetch_valuations(
+            stocks_only, workers=max(6, int(workers)), use_cache=use_cache,
+            progress_cb=progress_cb, cancel_event=cancel_event)
     panel = build_panel(bars_by_symbol, index_bars, lookback=lookback,
                         horizon=horizon, entry_lag=entry_lag,
                         return_mode=return_mode, progress_cb=progress_cb,
                         cancel_event=cancel_event,
                         size_map=size_map if neutralize else None,
-                        industry_map=industry_map if use_industry else None)
+                        industry_map=industry_map if use_industry else None,
+                        flow_map=flow_map, lhb_map=lhb_map,
+                        lhb_start=lhb_start, val_map=val_map)
     panel.neutralize = bool(neutralize and panel.sizes is not None)
     panel.use_industry = use_industry
     _check(cancel_event)
@@ -3076,9 +3959,24 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
                       exclude_limit=exclude_limit_up)
     live_weights, live_meta = select_weights(
         panel, all_stats, ic_dates, sign_map=wf.get("sign_map"))
+    if not live_weights and wf.get("weights"):
+        # 全样本贪心在采样日期上可能没有正增量; 退回训练段权重, 避免整轮无候选
+        live_weights = dict(wf["weights"])
+        live_meta = dict(wf.get("selected") or {})
+    regime = _index_regime(index_bars)
+    # 市场状态倾斜: 指数跌破 MA20 时降低动量/趋势, 提高低波与估值权重
+    if live_weights and regime is False:
+        tilted = {}
+        for key, w in live_weights.items():
+            cat = FACTOR_DEFS[key][1]
+            mult = (0.7 if cat in ("momentum", "trend")
+                    else 1.15 if cat in ("volatility", "value") else 1.0)
+            tilted[key] = w * mult
+        total_w = sum(abs(v) for v in tilted.values())
+        if total_w > 0:
+            live_weights = {k: v / total_w for k, v in tilted.items()}
     stocks = score_latest(panel, live_weights, universe, threshold=threshold,
                           exclude_limit_up=exclude_limit_up)
-    regime = _index_regime(index_bars)
     stocks = annotate_advice(stocks, wf,
                              vol_cap=1.5 if market == "crypto" else 0.8,
                              market_ok=True if regime is None else regime)
@@ -3112,6 +4010,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
             "weight": w, "status": status, "n_dates": st["n_dates"],
             "logic": _logic_status(key, st),
             "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
+            "turnover": lm.get("turnover"),
+            "fdr": lm.get("fdr"),
         })
     factor_rows.sort(key=lambda r: (abs(r["weight"]), abs(r["mean_ic"] or 0)),
                      reverse=True)
@@ -3196,6 +4096,10 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "weights": live_weights,
         "volume_analysis": vol_analysis,
         "meta": meta,
+        "gate": live_meta.get("__gate__"),
+        "fdr": live_meta.get("__fdr__"),
+        "fdr_q": live_meta.get("__fdr_q__"),
+        "embargo": wf.get("embargo"),
     }
 
 
