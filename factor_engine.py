@@ -952,6 +952,26 @@ def _std(xs, ddof=1):
     return math.sqrt(sum((x - m) ** 2 for x in vals) / (n - ddof))
 
 
+def _hac_t(vals, lag=None):
+    """IC 序列的 Newey-West HAC t 值, 修正日度 IC 的自相关。"""
+    xs = [x for x in vals if x is not None and math.isfinite(x)]
+    n = len(xs)
+    if n < 6:
+        return None
+    mean = sum(xs) / n
+    e = [x - mean for x in xs]
+    g0 = sum(x * x for x in e) / n
+    if g0 <= 0:
+        return None
+    L = max(1, min(5, n // 10)) if lag is None else max(0, int(lag))
+    s = g0
+    for k in range(1, min(L, n - 1) + 1):
+        gk = sum(e[i] * e[i - k] for i in range(k, n)) / n
+        s += 2.0 * (1.0 - k / float(L + 1)) * gk
+    var = s / n
+    return mean / math.sqrt(var) if var > 0 else None
+
+
 def _pearson(xs, ys):
     if len(xs) != len(ys):
         n = min(len(xs), len(ys))
@@ -2965,7 +2985,8 @@ def summarize_ic(stats, num_dates, num_symbols, half_life=60.0):
         mean = _mean(ics)
         std = _std(ics)
         icir = mean / std if (mean is not None and std and std > 0) else None
-        t = mean / (std / math.sqrt(n)) if (mean is not None and std and std > 0 and n) else None
+        t_ols = mean / (std / math.sqrt(n)) if (mean is not None and std and std > 0 and n) else None
+        t = _hac_t(ics) if n >= 6 else t_ols
         pos = sum(1 for x in ics if x > 0) / n if n else None
         consistency = max(pos, 1.0 - pos) if pos is not None else None
 
@@ -2989,7 +3010,7 @@ def summarize_ic(stats, num_dates, num_symbols, half_life=60.0):
         recent = ics[-20:]
         rows[key] = {
             "ics": ics, "by_date": d["by_date"], "n_dates": n,
-            "mean_ic": mean, "std_ic": std, "icir": icir, "t": t,
+            "mean_ic": mean, "std_ic": std, "icir": icir, "t": t, "t_ols": t_ols,
             "pos_rate": pos, "consistency": consistency,
             "ew_mean_ic": ew_mean, "ew_icir": ew_icir,
             "recent_mean_ic": _mean(recent) if recent else None,
@@ -3046,6 +3067,55 @@ def _cap_weights(weights, cap=0.35):
     return {k: v / total for k, v in w.items()} if total > 0 else w
 
 
+def ensemble_weights(panel, stats, ic_dates, windows=(120, 180, 250), **kwargs):
+    """多回看窗口因子集成: 各窗口独立选因子后按窗口长度加权平均。
+
+    单窗口选权对样本区间敏感; 多窗口集成能降低某一轮行情/某段样本的偶然性。
+    """
+    parts = []
+    for w in windows:
+        sub = ic_dates[-w:] if len(ic_dates) > w else list(ic_dates)
+        if len(sub) < max(30, min(60, w // 2)):
+            continue
+        st = summarize_ic(_subset_ic_stats(stats, set(sub)),
+                          len(sub), len(panel.symbols))
+        wt, meta = select_weights(panel, st, sub, **kwargs)
+        if wt:
+            parts.append((len(sub), wt, meta))
+    if not parts:
+        st = summarize_ic(stats, len(ic_dates), len(panel.symbols))
+        return select_weights(panel, st, ic_dates, **kwargs)
+    acc = {}
+    total_n = 0
+    base_n, _, base_meta = max(parts, key=lambda x: x[0])
+    base_meta = dict(base_meta or {})
+    for n, wt, _meta in parts:
+        for key, v in wt.items():
+            acc[key] = acc.get(key, 0.0) + n * v
+        total_n += n
+    out = {k: v / total_n for k, v in acc.items()}
+    out = _cap_weights(out, cap=0.35)
+    for key, v in out.items():
+        if key in base_meta:
+            base_meta[key] = dict(base_meta[key])
+            base_meta[key]["weight"] = v
+            base_meta[key]["reason"] = "多窗口集成"
+        else:
+            base_meta[key] = {"sign": 1.0 if v > 0 else -1.0,
+                              "strength": abs(v), "weight": v,
+                              "reason": "多窗口集成"}
+    for key in list(base_meta):
+        if key.startswith("__"):
+            continue
+        if key not in out:
+            base_meta[key] = dict(base_meta.get(key) or {})
+            base_meta[key]["weight"] = 0.0
+            if not base_meta[key].get("reason"):
+                base_meta[key]["reason"] = "多窗口未入选"
+    base_meta["__ensemble__"] = list(windows)
+    return out, base_meta
+
+
 def _segment_stability(st, date_indices, blocks=3, min_blocks=2, min_ic=0.005):
     """把 IC 序列按日期分段, 看因子方向是否在各段都成立(持续稳定)。"""
     ics = st.get("ics") or []
@@ -3097,7 +3167,7 @@ def _rank_turnover(panel, key, dates, S):
 
 
 def _greedy_select(panel, eligible, dates, S, max_factors=8,
-                   min_gain=0.0015, turnover_penalty=0.01):
+                   min_gain=0.0015, turnover_penalty=0.01, max_per_cat=3):
     """按组合 RankIC 增量做前向贪心选择: 只保留真正提升组合 IC 的因子。
     目标 = 组合 RankIC - 惩罚×因子换手, 避免选出高频翻转的高成本因子。"""
     if not eligible or not dates:
@@ -3143,7 +3213,14 @@ def _greedy_select(panel, eligible, dates, S, max_factors=8,
     while remaining and len(selected) < max_factors:
         best = None
         best_val = best_ic
+        cat_count = {}
+        for key, _s, _st in selected:
+            cat = FACTOR_DEFS[key][1]
+            cat_count[cat] = cat_count.get(cat, 0) + 1
         for cand in remaining:
+            cat = FACTOR_DEFS[cand[0]][1]
+            if cat_count.get(cat, 0) >= max_per_cat:
+                continue
             ic = comp_ic(selected + [cand])
             if ic is None:
                 continue
@@ -3195,7 +3272,8 @@ def _bh_qvalues(stats):
 def select_weights(panel, stats, date_indices, min_coverage=0.5,
                    min_abs_ic=0.01, min_t=None, min_consistency=0.55,
                    corr_cap=0.85, sign_map=None, cancel_event=None,
-                   use_fdr=True, fdr_q=0.20, cluster_corr=0.80):
+                   use_fdr=True, fdr_q=0.20, cluster_corr=0.80,
+                   fold_map=None, equal_blend=0.20):
     S = len(panel.symbols)
     # 5 日周期 + 短回看时有效 IC 日期天然较少, 门槛随之放宽, 但不低于 8 天
     min_dates = min(20, max(8, len(date_indices) // 2))
@@ -3210,6 +3288,7 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
         for key, st in stats.items():
             why = None
             seg_score = 1.0
+            fold_score = 1.0
             ref_mean = (st["ew_mean_ic"] if st.get("ew_mean_ic") is not None
                         else st["mean_ic"])
             ref_icir = st["ew_icir"] if st.get("ew_icir") is not None else st["icir"]
@@ -3242,8 +3321,13 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
                     seg_score, seg_ok = _segment_stability(st, date_indices)
                     if len(date_indices) >= 20 and not seg_ok:
                         why = "分段不稳定"
+                    elif (fold_map is not None and key in fold_map
+                          and fold_map[key] < 0.5):
+                        why = "折间方向不稳定"
                     elif sign_map is not None and key in sign_map and not sign_map[key]:
                         why = "样本外变号"
+                    elif fold_map is not None and key in fold_map:
+                        fold_score = 0.6 + 0.4 * fold_map[key]
             if why:
                 rs[key] = why
                 continue
@@ -3260,7 +3344,8 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
             strength = (max(0.01, abs(ref_icir or 0.0))
                         * math.sqrt(max(0.0, st["coverage"]))
                         * st["n_dates"] / (st["n_dates"] + 20.0)
-                        * t_shrink * (0.5 + 0.5 * seg_score) * logic_boost)
+                        * t_shrink * (0.5 + 0.5 * seg_score)
+                        * logic_boost * fold_score)
             elig.append((key, sign, strength))
         elig.sort(key=lambda x: x[2], reverse=True)
         return elig, rs
@@ -3300,7 +3385,8 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
         eligible = pruned
 
     # 前向贪心: 只看对组合 RankIC 有增量贡献的因子, 避免"单因子显著但冗余"
-    selected = _greedy_select(panel, eligible, sample_dates, S, max_factors=8)
+    max_f = 8 if len(date_indices) >= 120 else (6 if len(date_indices) >= 60 else 4)
+    selected = _greedy_select(panel, eligible, sample_dates, S, max_factors=max_f)
     chosen = set(k for k, _s, _st in selected)
     kept = []
     meta = {}
@@ -3327,6 +3413,12 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
     if total > 0:
         weights = {key: sign * strength / total for key, sign, strength in kept}
         weights = _cap_weights(weights, cap=0.35)
+        # 向等权收缩, 降低小样本下权重估计误差(保留方向)
+        if len(weights) >= 2 and equal_blend > 0:
+            eq = 1.0 / len(weights)
+            weights = {k: ((1.0 - equal_blend) * w
+                           + equal_blend * math.copysign(eq, w))
+                       for k, w in weights.items()}
         for key, w in weights.items():
             meta[key]["weight"] = w
             meta[key]["reason"] = "入选"
@@ -3349,7 +3441,8 @@ def _summarize_ic_values(ics, num_dates):
     mean = sum(vals) / n
     std = _std(vals)
     icir = mean / std if std and std > 0 else None
-    t = mean / (std / math.sqrt(n)) if std and std > 0 else None
+    t = _hac_t(vals) if n >= 6 else (
+        mean / (std / math.sqrt(n)) if std and std > 0 else None)
     return {"n_dates": n, "mean_ic": mean, "std_ic": std,
             "icir": icir, "t": t, "dates": num_dates}
 
@@ -3515,6 +3608,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
     # 用于判断因子组合的样本外表现是否只在某一段行情里偶然有效
     folds = []
     fold_ics = []
+    fold_stats_list = []
     if n >= 30:
         for f in range(3):
             lo = int(n * (0.5 + f / 6.0))
@@ -3524,6 +3618,9 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 continue
             tr_stats = summarize_ic(_subset_ic_stats(stats, set(tr)),
                                     len(tr), len(panel.symbols))
+            fold_stats_list.append(
+                summarize_ic(_subset_ic_stats(stats, set(te)),
+                             len(te), len(panel.symbols)))
             fw, _fm = select_weights(panel, tr_stats, tr, **weight_kwargs)
             if not fw:
                 folds.append({"train": len(tr), "test": len(te), "ic": None})
@@ -3532,8 +3629,22 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
             folds.append({"train": len(tr), "test": len(te),
                           "ic": ev.get("mean_ic"), "t": ev.get("t")})
             fold_ics.extend(ev.get("ics") or [])
+    # 每个因子在 3 个滚动测试窗中的方向一致率(供最终实盘权重降权)
+    factor_folds = {}
+    for key in stats:
+        base = (train_stats.get(key) or {}).get("mean_ic")
+        if base is None:
+            continue
+        signs = []
+        for fs in fold_stats_list:
+            m = (fs.get(key) or {}).get("mean_ic")
+            if m is not None:
+                signs.append((m > 0) == (base > 0))
+        if signs:
+            factor_folds[key] = sum(signs) / float(len(signs))
     oos_folds = _summarize_ic_values(fold_ics, n) if fold_ics else _summarize_ic_values([], 0)
     return {"weights": weights, "selected": meta, "sign_map": sign_map,
+            "factor_folds": factor_folds,
             "oos": oos, "equal_oos": equal_oos, "portfolio": portfolio,
             "train_dates": len(train_dates), "test_dates": len(test_dates),
             "folds": folds, "oos_folds": oos_folds, "fallback": fallback,
@@ -3694,6 +3805,19 @@ def score_latest(panel, weights, universe_rows, threshold=None,
                        if flow_latest.get("bp_mrq") else u.get("pb")),
         })
     rows.sort(key=lambda r: r.get("_comp") or -1e18, reverse=True)
+    # 行业集中度: 同一行业进入前列超过3只后逐只小幅降权, 避免候选被单一板块占满
+    if len(rows) >= 10:
+        counts = {}
+        for r in rows:
+            ind = r.get("industry")
+            if not ind or ind in ("…", "—", ""):
+                continue
+            c = counts.get(ind, 0)
+            if c >= 3:
+                r["_comp"] = (r.get("_comp") or 0.0) - min(0.012, 0.003 * (c - 2))
+                r["industry_crowded"] = True
+            counts[ind] = c + 1
+        rows.sort(key=lambda r: r.get("_comp") or -1e18, reverse=True)
     # 合成值映射为横截面分位得分(0~100): 阈值 85/95 才有明确统计含义
     if rows:
         pr = _percentile_rank([r.get("_comp") for r in rows])
@@ -3779,6 +3903,8 @@ def annotate_advice(rows, wf, vol_cap=0.8, market_ok=True):
         pct = r.get("pct")
         if pct is not None and pct >= 7:
             reason += "；当日涨幅偏高"
+        if r.get("industry_crowded"):
+            reason += "；行业集中度降权"
         r["advice"] = label
         r["advice_reason"] = reason
         r["evidence"] = "正向" if evidence else "不足"
@@ -3790,12 +3916,50 @@ def _empty_factor_row(key):
         "key": key, "label": FACTOR_DEFS[key][0],
         "category": FACTOR_DEFS[key][1],
         "category_label": CATEGORY_LABEL[FACTOR_DEFS[key][1]],
-        "mean_ic": None, "icir": None, "t": None, "coverage": 0.0,
+        "mean_ic": None, "icir": None, "t": None, "t_ols": None, "coverage": 0.0,
         "recent_ic": None, "win_rate": None, "ew_icir": None,
         "sign": 0, "weight": 0.0, "status": "无数据", "n_dates": 0,
         "logic": "无先验", "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
         "turnover": None, "fdr": None,
     }
+
+
+def score_calibration(panel, weights, date_indices, buckets=5):
+    """历史综合分位桶 -> 前瞻收益均值/胜率, 用于解释分数含义。"""
+    if not weights or not date_indices:
+        return []
+    S = len(panel.symbols)
+    ranks = build_rank_panel(panel)
+    min_cov = max(1, len(weights) // 2)
+    samples = []
+    for di in date_indices:
+        off = di * S
+        comps, fwds = [], []
+        for si in range(S):
+            y = panel.forward[off + si]
+            if not math.isfinite(y):
+                continue
+            c, _cov = _composite(ranks, weights, off, si, min_cov=min_cov)
+            if c is None:
+                continue
+            comps.append(c)
+            fwds.append(y)
+        if len(comps) < 20:
+            continue
+        pr = _percentile_rank(comps)
+        for p, f in zip(pr, fwds):
+            if p is not None:
+                samples.append((p, f))
+    out = []
+    for b in range(buckets):
+        lo, hi = b / float(buckets), (b + 1) / float(buckets)
+        vals = [f for p, f in samples
+                if p >= lo and (p < hi or b == buckets - 1)]
+        if vals:
+            out.append({"bucket": f"{int(lo * 100)}-{int(hi * 100)}%",
+                        "n": len(vals), "mean_ret": _mean(vals),
+                        "hit": sum(1 for x in vals if x > 0) / float(len(vals))})
+    return out
 
 
 def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
@@ -3957,8 +4121,9 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
 
     wf = walk_forward(panel, stats, ic_dates, top_k=20, horizon=horizon,
                       exclude_limit=exclude_limit_up)
-    live_weights, live_meta = select_weights(
-        panel, all_stats, ic_dates, sign_map=wf.get("sign_map"))
+    live_weights, live_meta = ensemble_weights(
+        panel, stats, ic_dates, sign_map=wf.get("sign_map"),
+        fold_map=wf.get("factor_folds"))
     if not live_weights and wf.get("weights"):
         # 全样本贪心在采样日期上可能没有正增量; 退回训练段权重, 避免整轮无候选
         live_weights = dict(wf["weights"])
@@ -3977,6 +4142,7 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
             live_weights = {k: v / total_w for k, v in tilted.items()}
     stocks = score_latest(panel, live_weights, universe, threshold=threshold,
                           exclude_limit_up=exclude_limit_up)
+    calibration = score_calibration(panel, live_weights, ic_dates)
     stocks = annotate_advice(stocks, wf,
                              vol_cap=1.5 if market == "crypto" else 0.8,
                              market_ok=True if regime is None else regime)
@@ -4001,6 +4167,7 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
             "category": FACTOR_DEFS[key][1],
             "category_label": CATEGORY_LABEL[FACTOR_DEFS[key][1]],
             "mean_ic": st["mean_ic"], "icir": st["icir"], "t": st["t"],
+            "t_ols": st.get("t_ols"),
             "coverage": st["coverage"],
             "recent_ic": st.get("recent_mean_ic"),
             "win_rate": st.get("win_rate"),
@@ -4080,6 +4247,7 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "entry_lag": entry_lag,
         "return_mode": return_mode,
         "selected": len([r for r in factor_rows if r["weight"]]),
+        "ensemble": live_meta.get("__ensemble__"),
         "cache_hits": cache_hits,
         "sources": sources,
         "elapsed": time.time() - t0,
@@ -4100,6 +4268,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "fdr": live_meta.get("__fdr__"),
         "fdr_q": live_meta.get("__fdr_q__"),
         "embargo": wf.get("embargo"),
+        "ensemble": live_meta.get("__ensemble__"),
+        "calibration": calibration,
     }
 
 

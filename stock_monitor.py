@@ -3288,6 +3288,7 @@ class StockMonitorApp:
         self.factor_meta = {}
         self.factor_wf = {}
         self.factor_vol_stats = {}
+        self.factor_calibration = []
         self.factor_sort_col = None
         self.factor_sort_desc = True
         self.factor_stat_sort_col = None
@@ -5487,6 +5488,7 @@ class StockMonitorApp:
         self.factor_meta = result.get("meta") or {}
         self.factor_wf = result.get("walk_forward") or {}
         self.factor_vol_stats = result.get("volume_analysis") or {}
+        self.factor_calibration = result.get("calibration") or []
         self.factor_sort_col = None
         self.factor_sort_desc = True
         self.factor_stat_sort_col = None
@@ -5535,10 +5537,17 @@ class StockMonitorApp:
         if folds:
             pos = sum(1 for f in folds if f["ic"] > 0)
             parts.append(f"滚动折 {pos}/{len(folds)} 正")
+        calib = getattr(self, "factor_calibration", []) or []
+        top_cal = next((c for c in calib if str(c.get("bucket", "")).startswith("80")), None)
+        if top_cal and top_cal.get("mean_ret") is not None:
+            parts.append(f"80-100分历史次日 {top_cal['mean_ret'] * 100:+.2f}%"
+                         f"/胜率 {top_cal.get('hit', 0) * 100:.0f}%")
         if meta.get("industry_neutral"):
             parts.append("行业+规模中性")
         elif meta.get("neutralize"):
             parts.append("规模中性")
+        if meta.get("ensemble"):
+            parts.append("多窗口集成 " + "/".join(str(x) for x in meta["ensemble"]))
         if meta.get("market_regime") == "down":
             parts.append("指数<MA20")
         if eq is not None:
