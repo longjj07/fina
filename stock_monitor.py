@@ -5540,7 +5540,8 @@ class StockMonitorApp:
         calib = getattr(self, "factor_calibration", []) or []
         top_cal = next((c for c in calib if str(c.get("bucket", "")).startswith("80")), None)
         if top_cal and top_cal.get("mean_ret") is not None:
-            parts.append(f"80-100分历史次日 {top_cal['mean_ret'] * 100:+.2f}%"
+            scope = meta.get("calibration_scope") or "全样本"
+            parts.append(f"{scope}80-100分次日 {top_cal['mean_ret'] * 100:+.2f}%"
                          f"/胜率 {top_cal.get('hit', 0) * 100:.0f}%")
         if meta.get("industry_neutral"):
             parts.append("行业+规模中性")
@@ -5548,6 +5549,8 @@ class StockMonitorApp:
             parts.append("规模中性")
         if meta.get("ensemble"):
             parts.append("多窗口集成 " + "/".join(str(x) for x in meta["ensemble"]))
+        if meta.get("regime_blend"):
+            parts.append("行情分状态加权")
         if meta.get("market_regime") == "down":
             parts.append("指数<MA20")
         if eq is not None:

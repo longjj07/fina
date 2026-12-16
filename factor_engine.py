@@ -1947,6 +1947,20 @@ def _index_regime(index_bars, n=20):
     return closes[-1] >= ma
 
 
+def _index_regime_series(index_bars, n=20):
+    """每个交易日的市场状态: {date: bool(指数收盘 >= MA20)}。"""
+    out = {}
+    closes, dates = [], []
+    for b in index_bars or []:
+        if b and b[2] is not None:
+            closes.append(b[2])
+            dates.append(b[0])
+    for i in range(n - 1, len(closes)):
+        ma = sum(closes[i - n + 1:i + 1]) / float(n)
+        out[dates[i]] = closes[i] >= ma
+    return out
+
+
 def _indicators(bars):
     n = len(bars)
     d = [b[0] for b in bars]
@@ -3147,13 +3161,20 @@ def _segment_stability(st, date_indices, blocks=3, min_blocks=2, min_ic=0.005):
 
 
 def _rank_turnover(panel, key, dates, S):
-    """因子横截面分位的日均换手(0~1); 越低越稳定。"""
+    """因子横截面分位的日均换手(0~1); 越低越稳定。
+
+    dates 可能是稀疏采样日, 这里展开成覆盖同一区间的连续交易日再算日均,
+    避免用采样间隔把换手低估。
+    """
     ranks = panel.ranks.get(key)
-    if ranks is None:
+    if ranks is None or not dates:
         return 0.0
+    lo, hi = min(dates), max(dates)
+    if hi - lo > 120:
+        lo = hi - 120
     vals = []
-    for j in range(1, len(dates)):
-        o0, o1 = dates[j - 1] * S, dates[j] * S
+    for di in range(lo + 1, hi + 1):
+        o0, o1 = (di - 1) * S, di * S
         tot = 0.0
         n = 0
         for si in range(S):
@@ -3364,7 +3385,7 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
         if len(eligible) >= 2:
             break
 
-    sample_dates = date_indices[::max(1, len(date_indices) // 12)] or date_indices
+    sample_dates = date_indices[::max(1, len(date_indices) // 20)] or date_indices
     build_rank_panel(panel)
 
     # 相关性聚类: 同一簇只保留强度最高的因子, 减少 MACD/KDJ/RSI 等同源冗余
@@ -3562,7 +3583,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 "oos": _summarize_ic_values([], 0),
                 "equal_oos": _summarize_ic_values([], 0),
                 "portfolio": _simulate_topk(panel, {}, [], top_k=top_k, horizon=horizon),
-                "train_dates": 0, "test_dates": 0,
+                "train_dates": 0, "test_dates": 0, "test_ic_dates": [],
                 "folds": [], "oos_folds": _summarize_ic_values([], 0),
                 "note": "有效IC日期不足，无法做样本外检验"}
     # 前向收益跨 h 日, 训练/测试之间留出重叠窗口, 避免信息泄漏
@@ -3595,6 +3616,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
                 "equal_oos": _summarize_ic_values([], 0),
                 "portfolio": _simulate_topk(panel, {}, [], top_k=top_k, horizon=horizon),
                 "train_dates": len(train_dates), "test_dates": len(test_dates),
+                "test_ic_dates": test_dates,
                 "folds": [], "oos_folds": _summarize_ic_values([], 0),
                 "embargo": emb,
                 "note": "训练集没有因子通过筛选，样本外无法评价"}
@@ -3647,6 +3669,7 @@ def walk_forward(panel, stats, ic_dates, split=0.7, top_k=20, horizon=1,
             "factor_folds": factor_folds,
             "oos": oos, "equal_oos": equal_oos, "portfolio": portfolio,
             "train_dates": len(train_dates), "test_dates": len(test_dates),
+            "test_ic_dates": test_dates,
             "folds": folds, "oos_folds": oos_folds, "fallback": fallback,
             "embargo": emb,
             "note": "训练段无因子, 用全样本权重做样本外诊断(偏乐观)" if fallback else ""}
@@ -3688,6 +3711,7 @@ def score_latest(panel, weights, universe_rows, threshold=None,
     off = di * S
     rank_panel = build_rank_panel(panel)
     by_symbol = {r["symbol"]: r for r in universe_rows}
+    total_abs_w = sum(abs(w) for w in weights.values()) or 1.0
     rows = []
     for si, sym in enumerate(panel.symbols):
         total = 0.0
@@ -3720,6 +3744,9 @@ def score_latest(panel, weights, universe_rows, threshold=None,
                 if cj is not None:
                     vals.append(cj)
             comp = sum(vals) / len(vals)
+        # 缺失因子越多越向中性收缩, 避免只有 1-2 个因子数据时被推到极端分位
+        cov_ratio = min(1.0, abs_total / total_abs_w)
+        comp *= 0.5 + 0.5 * cov_ratio
         cat_comp = {cat: (cat_sum[cat] / cat_abs[cat] if cat_abs[cat] > 0 else None)
                     for cat, _label in CATEGORIES}
         contribs.sort(key=lambda x: abs(x[0]), reverse=True)
@@ -4129,8 +4156,44 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         live_weights = dict(wf["weights"])
         live_meta = dict(wf.get("selected") or {})
     regime = _index_regime(index_bars)
-    # 市场状态倾斜: 指数跌破 MA20 时降低动量/趋势, 提高低波与估值权重
-    if live_weights and regime is False:
+    regime_blend = False
+    # 行情分状态权重: 用当前状态(指数在/不在MA20)的历史交易日单独选一套因子,
+    # 与全样本权重 50/50 混合, 让弱市/强市用不同的因子组合。
+    if live_weights and regime is not None:
+        try:
+            regime_map = _index_regime_series(index_bars)
+            reg_dates = [di for di in ic_dates
+                         if regime_map.get(panel.dates[di]) == regime]
+            if len(reg_dates) >= max(50, int(len(ic_dates) * 0.30)):
+                rw, _rm = ensemble_weights(
+                    panel, stats, reg_dates, sign_map=wf.get("sign_map"),
+                    fold_map=wf.get("factor_folds"))
+                if rw:
+                    keys = set(live_weights) | set(rw)
+                    blend = {k: 0.5 * live_weights.get(k, 0.0)
+                             + 0.5 * rw.get(k, 0.0) for k in keys}
+                    blend = {k: v for k, v in blend.items() if abs(v) > 0.005}
+                    if blend:
+                        live_weights = _cap_weights(blend, cap=0.35)
+                        for k, v in live_weights.items():
+                            lm = live_meta.get(k)
+                            if isinstance(lm, dict):
+                                lm["weight"] = v
+                            else:
+                                live_meta[k] = {"sign": 1.0 if v > 0 else -1.0,
+                                                "strength": abs(v),
+                                                "weight": v, "reason": "行情加权"}
+                        for k, lm in live_meta.items():
+                            if (not k.startswith("__") and isinstance(lm, dict)
+                                    and k not in live_weights):
+                                lm["weight"] = 0.0
+                                if lm.get("reason") == "入选":
+                                    lm["reason"] = "行情加权后剔除"
+                        regime_blend = True
+        except Exception:
+            regime_blend = False
+    # 弱市静态倾斜: 行情分状态权重不可用时作为兜底
+    if live_weights and regime is False and not regime_blend:
         tilted = {}
         for key, w in live_weights.items():
             cat = FACTOR_DEFS[key][1]
@@ -4140,9 +4203,19 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         total_w = sum(abs(v) for v in tilted.values())
         if total_w > 0:
             live_weights = {k: v / total_w for k, v in tilted.items()}
+            for k, v in live_weights.items():
+                lm = live_meta.get(k)
+                if isinstance(lm, dict):
+                    lm["weight"] = v
     stocks = score_latest(panel, live_weights, universe, threshold=threshold,
                           exclude_limit_up=exclude_limit_up)
-    calibration = score_calibration(panel, live_weights, ic_dates)
+    calib_dates = wf.get("test_ic_dates") or []
+    if len(calib_dates) >= 20:
+        calibration = score_calibration(panel, live_weights, calib_dates)
+        calib_scope = "样本外"
+    else:
+        calibration = score_calibration(panel, live_weights, ic_dates)
+        calib_scope = "全样本"
     stocks = annotate_advice(stocks, wf,
                              vol_cap=1.5 if market == "crypto" else 0.8,
                              market_ok=True if regime is None else regime)
@@ -4162,6 +4235,9 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         lm = live_meta.get(key, {})
         w = lm.get("weight", 0.0)
         status = "入选" if w else lm.get("reason", "未入选")
+        turnover = lm.get("turnover")
+        if turnover is None and w:
+            turnover = _rank_turnover(panel, key, ic_dates, len(panel.symbols))
         factor_rows.append({
             "key": key, "label": FACTOR_DEFS[key][0],
             "category": FACTOR_DEFS[key][1],
@@ -4177,7 +4253,7 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
             "weight": w, "status": status, "n_dates": st["n_dates"],
             "logic": _logic_status(key, st),
             "thesis": FACTOR_PRIOR.get(key, (0, ""))[1],
-            "turnover": lm.get("turnover"),
+            "turnover": turnover,
             "fdr": lm.get("fdr"),
         })
     factor_rows.sort(key=lambda r: (abs(r["weight"]), abs(r["mean_ic"] or 0)),
@@ -4248,6 +4324,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "return_mode": return_mode,
         "selected": len([r for r in factor_rows if r["weight"]]),
         "ensemble": live_meta.get("__ensemble__"),
+        "regime_blend": bool(regime_blend),
+        "calibration_scope": calib_scope,
         "cache_hits": cache_hits,
         "sources": sources,
         "elapsed": time.time() - t0,
@@ -4270,6 +4348,8 @@ def run_factor_screen(limit=300, lookback=250, horizon=1, bars_n=320,
         "embargo": wf.get("embargo"),
         "ensemble": live_meta.get("__ensemble__"),
         "calibration": calibration,
+        "calibration_scope": calib_scope,
+        "regime_blend": bool(regime_blend),
     }
 
 
