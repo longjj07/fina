@@ -21,6 +21,9 @@
 - **右键菜单**：复制代码 / **查看板块概念**（A股/ETF，含板块当日涨幅）/ **查看分笔成交** / **综合评分/买入区间** / 查看公告消息（A股）/ 查看24h资讯
 - **点击表头排序**：现价、涨跌幅、成交量等任意列，升/降序切换
 - **币安风格深色界面**：`#0B0E11` 深底 + `#F0B90B` 强调色，标签页/表格/按钮/弹窗统一配色
+- **界面自适应**：窗口初始尺寸按屏幕可用区域（含高 DPI 缩放）自动计算并居中；
+  因子/选股/币安/综合评估/自选页的工具栏按实际宽度自动换行，自选与选股结果表带横向滚动条，
+  小屏或放大字体时「运行」「立即刷新」等按钮不会被挤出窗口
 - **结果导出**：选股器与因子选股结果可一键导出 CSV（UTF-8-BOM，Excel 直接打开）
 
 ### 🔍 选股器（A股 / 美股 / ETF）
@@ -551,7 +554,7 @@ pip install pywencai        # 会带装 pandas/requests 等
 | 选股器 美股列表 | Yahoo 预置筛选（主）；东财美股列表回退 | 报价/涨跌幅/量比/换手/市值/行业；与因子选股共用同一接口 |
 | 选股器 ETF列表 | 新浪 `node=etf_hq_fund` | 成交额/换手率，过滤货币/债类 |
 | 量比/换手补齐 | 东方财富 `push2.eastmoney.com/api/qt/ulist.np/get` 批量（主）+ 腾讯单只回退 | A股/港股/美股批量快照，失败自动熔断 |
-| 历史日K（昨日涨幅/连涨/昨日量能） | A股/港股: 腾讯 fqkline → 新浪；美股: 东财 kline → Yahoo（预留）→ Nasdaq | 腾讯前复权、新浪不回权；东财美股前复权 |
+| 历史日K（昨日涨幅/连涨/昨日量能） | A股/港股: 腾讯 fqkline → 新浪 → 东财 kline；美股: Yahoo → 腾讯 → 新浪 → Nasdaq → 东财 kline | 腾讯前复权、新浪不回权；东财前复权；所有地址带备用域名 |
 | 分笔成交 | 腾讯逐笔（A股）/ 东财逐笔（港美股）/ Binance trades（加密）/ Yahoo 1分钟分时兜底 | 5 秒刷新，显示时间/价格/量/买卖方向 |
 | 综合评估基本面 | 腾讯长格式 + Nasdaq summary + SEC companyconcept | 美股补行业、目标价、营收/净利率/ROE/EPS；A股/ETF用腾讯字段 |
 | 美股新闻 | Yahoo Finance search news + 东财个股资讯 | 合并去重，关键词标利好/利空 |
@@ -562,14 +565,33 @@ pip install pywencai        # 会带装 pandas/requests 等
 | 行业 | 东方财富 F10 `emweb.securities.eastmoney.com` | 申万二级行业 |
 | 概念/板块 | 东方财富 `push2.eastmoney.com/api/qt/slist` | A股/ETF 所属板块 + 板块当日涨幅，磁盘缓存 1 天 |
 | 公告消息 | 东方财富 `np-anotice-stock.eastmoney.com` | A股公告，关键词标注利好/利空 |
-| 因子选股股票池 | 新浪 `Market_Center.getHQNodeData`（`sort=amount`） | 今日成交额前 N 只 A股 |
-| 因子选股日K | 腾讯 `web.ifzq.gtimg.cn` fqkline，失败回退新浪 | 腾讯前复权；新浪回退不复权，用于 82 个因子与 IC 计算 |
+| 因子选股股票池 | 新浪 `Market_Center.getHQNodeData`（`sort=amount`，失败自动切东财 clist） | 今日成交额前 N 只 A股/ETF |
+| 因子选股日K | 腾讯 `web.ifzq.gtimg.cn` fqkline → 新浪 → 东财 kline（均带备用域名） | 腾讯前复权；新浪回退不复权，用于 82 个因子与 IC 计算；全部失败时用 SQLite 旧缓存 |
 | 主力资金流（自选/因子） | 东财 `push2his.eastmoney.com/.../fflow/daykline`（历史）<br>`push2.eastmoney.com/.../ulist.np`（实时批量） | A股/ETF/港股/美股统一口径：主力=大单+超大单净额；历史约 120 日；实时快照 5 秒复用，历史按 symbol 增量写入 SQLite |
 | 龙虎榜机构席位 | 东财 `datacenter-web.eastmoney.com` `RPT_ORGANIZATION_TRADE_DETAILS` | A股机构专用席位买卖，按日批量拉取、按日增量缓存；自选 30 分钟刷新，因子按 20 日窗口聚合 |
 | 每日估值（A股） | 东财 `datacenter-web.eastmoney.com` `RPT_VALUEANALYSIS_DET` | PE_TTM/PB_MRQ/PS_TTM/流通市值，每只 500 条日频，按 symbol 写入 SQLite |
 | 加密资金流 | Binance 日K `takerBuyBaseVolume / volume` | 主动买入占比作为资金流代理，无需额外请求 |
 
 - 免费、免密钥、大陆直连
+- **备用域名自动切换（新电脑/不同网络环境防「数据为空」）**：每个数据源都配置了同组备用域名/镜像，
+  主地址 DNS 失败、超时、返回 403/451/5xx 或被劫持成 HTML 页面时，会自动切换下一个备用地址重试；
+  失败的主机进入 60 秒冷却，后续请求优先走可用地址。不需要改任何配置：
+  - 东财行情/列表 `push2.eastmoney.com` ↔ `82/7/10.push2` / `push2delay` / `push2his`
+  - 东财历史K线/资金流 `push2his.eastmoney.com` ↔ `1/2/3/7/10/82.push2his` / `push2` / `push2delay`
+  - 东财 F10 `emweb.securities.eastmoney.com` ↔ `emweb.eastmoney.com`
+  - 东财数据中心 `datacenter-web.eastmoney.com` ↔ `datacenter.eastmoney.com`
+  - 新浪列表/日K `vip.stock.finance.sina.com.cn` ↔ `money.finance.sina.com.cn`
+  - 腾讯日K `web.ifzq.gtimg.cn` ↔ `ifzq.gtimg.cn` ↔ `proxy.finance.qq.com/ifzqgtimg`
+  - 腾讯行情 `qt.gtimg.cn` ↔ `sqt.gtimg.cn` ↔ `web.sqt.gtimg.cn`
+  - Binance 公有行情主用 `data-api.binance.vision`（无地区限制）↔ `api.binance.com` / `api1~4.binance.com`；
+    OKX `www.okx.com` ↔ `aws.okx.com`
+  - Yahoo `query1.finance.yahoo.com` ↔ `query2.finance.yahoo.com`（及 `FINA_YAHOO_BASE` 自定义地址）
+- **跨数据源兜底**：
+  - 自选报价：新浪 → 腾讯 → 东财（A股/ETF/港股/美股均补齐，不再出现整列空白）
+  - A股/ETF 股票池：新浪 → 东财 clist
+  - A股/港股日K：腾讯 → 新浪 → 东财 kline；美股日K：Yahoo → 腾讯 → 新浪 → Nasdaq → 东财
+  - 加密：Binance（`data-api.binance.vision` 主）→ OKX
+  - 资金流/龙虎榜/估值/K线：接口失败时回退到 SQLite 里已有的旧缓存，不把页面清空
 - **代理自动回退**：系统代理（如 Clash/V2Ray 的 `127.0.0.1:xxxx`）进程未运行时自动改直连，
   避免「代理已关闭但 Windows 仍保留代理设置」导致的所有请求 `ConnectionRefused`
 - **运行错误日志**：界面回调/线程/数据抓取异常写入 `stock_monitor.log`，便于排查
@@ -599,9 +621,14 @@ pip install pywencai        # 会带装 pandas/requests 等
 > ```
 >
 > 无需根据代理开关改配置：有代理时自动走代理访问 Yahoo；Yahoo 不可达时（无论代理开/关）
-> 自动切东财，10 分钟内不重复探测。`FINA_US_SOURCE=em` 仅用于强制东财优先。
-> Yahoo/Nasdaq 连续失败后会熔断 10 分钟，期间自动使用东财，不会反复等待超时。
-> 加密货币仍依赖 Binance/OKX，若两者均不可达则该市场暂不可用。
+> 自动切东财，探测失败后 60 秒重试（网络/代理刚启动时不会长期无数据）。`FINA_US_SOURCE=em` 仅用于强制东财优先。
+> Yahoo/Nasdaq 连续失败后短暂熔断 60 秒，期间自动使用东财，不会反复等待超时。
+> 加密货币公有行情优先走 `data-api.binance.vision`（无地区限制），失败再切 `api.binance.com` / `api1~4`，
+> 最后回退 OKX；若 Binance/OKX 均不可达则该市场暂不可用。
+>
+> **新电脑拉代码后数据为空？** 先确认网络能访问国内行情源（新浪/腾讯/东财）；程序会自动在主/备用域名间
+> 切换，并在实时接口全部失败时读取 `fina_cache.db` 中的历史缓存。加密行情不依赖代理，主地址已改为
+> 无地区限制的 `data-api.binance.vision`。若仍为空，可查看 `stock_monitor.log` 中的具体报错。
 
 如果要用**真正实时/券商级美股数据**，可选：
 

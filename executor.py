@@ -38,6 +38,12 @@ from dataclasses import dataclass, field
 
 PROD_BASE = "https://api.binance.com"
 TEST_BASE = "https://testnet.binance.vision"
+# 生产网备用入口: 某个域名被地区限制(451/403)或解析失败时自动切换
+PROD_MIRRORS = ("https://api.binance.com", "https://api1.binance.com",
+                "https://api2.binance.com", "https://api3.binance.com",
+                "https://api4.binance.com")
+# 公开行情镜像(不限制地区, 不支持签名接口)
+PUBLIC_VISION = "https://data-api.binance.vision"
 LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "binance_trades.jsonl")
 
@@ -64,7 +70,26 @@ class BinanceError(Exception):
         self.status = status
 
 
-def _http(url, headers=None, method="GET", timeout=10):
+def _candidate_urls(url, headers):
+    """主地址 + 备用域名(仅生产网 Binance 域名生效)。"""
+    for base in PROD_MIRRORS + (PUBLIC_VISION,):
+        if url.startswith(base + "/"):
+            signed = any(k.lower() == "x-mbx-apikey" for k in (headers or {}))
+            out = []
+            if not signed:
+                out.append(PUBLIC_VISION + url[len(base):])
+            for mb in PROD_MIRRORS:
+                u = mb + url[len(base):]
+                if u not in out:
+                    out.append(u)
+            # 保持原始地址在最前(或有公开镜像时用镜像优先)
+            if url not in out:
+                out.append(url)
+            return out
+    return [url]
+
+
+def _http_once(url, headers, method, timeout):
     req = urllib.request.Request(url, headers=headers or {}, method=method)
     proxy = os.environ.get("FINA_PROXY", "").strip()
     try:
@@ -75,28 +100,41 @@ def _http(url, headers=None, method="GET", timeout=10):
                 return r.read()
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read()
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        try:
-            data = json.loads(body)
-        except Exception:
-            data = {}
-        raise BinanceError(data.get("code", e.code), data.get("msg", body[:200]),
-                           e.code) from None
+    except urllib.error.HTTPError:
+        raise
     except urllib.error.URLError:
         # 系统代理不可用时改直连
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as r:
+            return r.read()
+
+
+def _http(url, headers=None, method="GET", timeout=10):
+    candidates = _candidate_urls(url, headers)
+    last_exc = None
+    for i, u in enumerate(candidates):
         try:
-            with opener.open(req, timeout=timeout) as r:
-                return r.read()
+            return _http_once(u, headers, method, timeout)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")
             try:
                 data = json.loads(body)
             except Exception:
                 data = {}
-            raise BinanceError(data.get("code", e.code), data.get("msg", body[:200]),
-                               e.code) from None
+            err = BinanceError(data.get("code", e.code),
+                               data.get("msg", body[:200]), e.code)
+            # 地区限制/网关错误/限流: 换下一个镜像; 业务错误直接抛出
+            if e.code in (403, 418, 429, 451, 500, 502, 503, 504) and i + 1 < len(candidates):
+                last_exc = err
+                continue
+            raise err from None
+        except Exception as e:
+            last_exc = e
+            if i + 1 >= len(candidates):
+                raise
+    if last_exc is not None:
+        raise last_exc
+    raise BinanceError(-1, "无可用接口地址")
 
 
 class BinanceClient:

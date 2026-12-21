@@ -25,6 +25,7 @@
 import argparse
 import bisect
 import datetime
+import gzip
 import http.client
 import json
 import math
@@ -34,6 +35,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 from array import array
@@ -51,10 +53,13 @@ SINA_LIST_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_
                  "Market_Center.getHQNodeData?page={page}&num={num}&sort=amount&asc=0"
                  "&node={node}&symbol=")
 KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{n},qfq"
-BINANCE_ALL_URL = "https://api.binance.com/api/v3/ticker/24hr"
-BINANCE_KLINES_URL = ("https://api.binance.com/api/v3/klines?"
+# Binance 公有行情优先用 data-api.binance.vision (不限制地区, 无代理也能取),
+# api.binance.com / api1-4 作为备用, 由 _http 的镜像切换自动尝试。
+BINANCE_ALL_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
+BINANCE_KLINES_URL = ("https://data-api.binance.vision/api/v3/klines?"
                       "symbol={sym}&interval=1d&limit={n}")
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles?instId={inst}&bar=1D&limit={n}"
+OKX_TICKERS_URL = "https://www.okx.com/api/v5/market/tickers?instType=SPOT"
 NASDAQ_SCREENER_URL = ("https://api.nasdaq.com/api/screener/stocks?"
                        "tableonly=true&limit=25&offset=0&download=true")
 # Yahoo 接口地址保留为可配置: 设置环境变量 FINA_YAHOO_BASE 可换成镜像/代理地址
@@ -93,7 +98,14 @@ EM_A_LIST_URL = ("https://{host}/api/qt/clist/get?"
                  "&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
                  "&fields=f12,f13,f14,f20,f21,f100")
 EM_A_LIST_HOSTS = ("push2.eastmoney.com", "82.push2.eastmoney.com",
-                   "push2his.eastmoney.com")
+                   "7.push2.eastmoney.com", "10.push2.eastmoney.com",
+                   "push2delay.eastmoney.com", "push2his.eastmoney.com")
+# 东财 clist 全字段: 新浪列表不可用时的备用股票池(价格/涨跌/成交额/换手/市值)
+EM_CLIST_URL = ("https://push2.eastmoney.com/api/qt/clist/get?"
+                "pn={page}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f6"
+                "&fs={fs}&fields=f2,f3,f5,f6,f8,f12,f13,f14,f15,f16,f17,f18,f20,f21,f100")
+EM_A_FS = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
+EM_ETF_FS = "b:MK0021,b:MK0022,b:MK0023,b:MK0024"
 
 
 def _load_style_cache():
@@ -124,21 +136,12 @@ def fetch_a_style_map(limit=300):
     out = {}
     pages = max(1, (limit + 99) // 100)
     for page in range(1, pages + 1):
-        rows = []
-        for host in EM_A_LIST_HOSTS:
-            for attempt in range(2):
-                try:
-                    raw = _http(EM_A_LIST_URL.format(host=host, page=page),
-                                UA, timeout=12)
-                    rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
-                            .get("diff") or [])
-                except Exception:
-                    rows = []
-                if rows:
-                    break
-                time.sleep(0.2)
-            if rows:
-                break
+        try:
+            data = _http_json(EM_A_LIST_URL.format(host="push2.eastmoney.com",
+                                                   page=page), UA, timeout=12)
+            rows = (data.get("data") or {}).get("diff") or []
+        except Exception:
+            rows = []
         if not rows:
             break
         for r in rows:
@@ -249,10 +252,9 @@ def _resolve_us_markets(codes):
         secids.extend(f"{m}.{base}" for m in (105, 106, 107))
     for i in range(0, len(secids), 120):
         try:
-            raw = _http(EM_ULIST_URL.format(secids=",".join(secids[i:i + 120])),
-                        UA, timeout=10)
-            rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
-                    .get("diff") or [])
+            data = _http_json(EM_ULIST_URL.format(secids=",".join(secids[i:i + 120])),
+                              UA, timeout=10)
+            rows = (data.get("data") or {}).get("diff") or []
             _flow_mark_ok()
         except Exception:
             _flow_mark_fail()
@@ -319,8 +321,8 @@ def fetch_flow_history(symbol, n=140, use_cache=True):
     if not secid or not _flow_open():
         return []
     try:
-        raw = _http(EM_FLOW_URL.format(secid=secid, n=n), UA, timeout=10)
-        rows = _parse_flow_rows(json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+        data = _http_json(EM_FLOW_URL.format(secid=secid, n=n), UA, timeout=10)
+        rows = _parse_flow_rows(data.get("data") or {})
         if rows:
             _flow_mark_ok()
         else:
@@ -402,9 +404,10 @@ def fetch_lhb_history(days=200, use_cache=True):
     ok = False
     while page <= pages and page <= 40:
         try:
-            raw = _http(LHB_URL.format(page=page, flt=flt), UA, timeout=15)
-            data = (json.loads(raw.decode("utf-8", "replace")).get("result") or {})
+            data = (_http_json(LHB_URL.format(page=page, flt=flt),
+                               UA, timeout=15).get("result") or {})
         except Exception:
+            # 单个域失败时, 允许落到本地缓存(下面统一处理)
             break
         pages = int(data.get("pages") or 1)
         rows = data.get("data") or []
@@ -504,11 +507,21 @@ def fetch_valuation_history(symbol, use_cache=True):
                 return rows
     flt = urllib.parse.quote(f'(SECURITY_CODE="{code}")')
     try:
-        raw = _http(VAL_URL.format(flt=flt), UA, timeout=12)
-        data = ((json.loads(raw.decode("utf-8", "replace")).get("result") or {})
-                .get("data") or [])
+        data = ((_http_json(VAL_URL.format(flt=flt), UA, timeout=12)
+                 .get("result") or {}).get("data") or [])
     except Exception:
-        return (hit or {}).get("rows") or []
+        # 接口失败时返回内存/磁盘里已有的旧数据, 不把页面变成空
+        if hit and hit.get("rows"):
+            return hit["rows"]
+        if cache_db is not None:
+            try:
+                ent = cache_db.get("valuation", code)
+            except Exception:
+                ent = None
+            stale = (ent or {}).get("data", {}).get("rows") or []
+            if stale:
+                return stale
+        return []
     rows = []
     for r in data:
         dt = str(r.get("TRADE_DATE") or "")[:10]
@@ -569,10 +582,9 @@ def fetch_flow_snapshot(symbols, chunk=50):
     out = {}
     for i in range(0, len(ids), chunk):
         try:
-            raw = _http(EM_ULIST_URL.format(secids=",".join(ids[i:i + chunk])),
-                        UA, timeout=8)
-            rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
-                    .get("diff") or [])
+            data = _http_json(EM_ULIST_URL.format(secids=",".join(ids[i:i + chunk])),
+                              UA, timeout=8)
+            rows = (data.get("data") or {}).get("diff") or []
             _flow_mark_ok()
         except Exception:
             _flow_mark_fail()
@@ -863,12 +875,120 @@ def _proxy_usable():
 
 
 _DOMESTIC_HOSTS = ("eastmoney.com", "sinajs.cn", "sina.com.cn",
-                   "gtimg.cn", "qq.com")
+                   "gtimg.cn", "qq.com", "iwencai.com")
 
 
 def _is_domestic(url):
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     return any(host == h or host.endswith("." + h) for h in _DOMESTIC_HOSTS)
+
+
+def _maybe_gunzip(data):
+    """部分接口(如东财 F10)即使未声明 Accept-Encoding 也会返回 gzip。"""
+    if data[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(data)
+        except Exception:
+            return data
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 数据源备用域名: 某个域名在另一台电脑上解析失败/被墙/被限流时自动切换。
+# 同一个接口组内地址路径一致, 所以可以只替换 host 后重试。
+# ---------------------------------------------------------------------------
+def _build_host_aliases():
+    table = {}
+
+    def add_group(hosts):
+        for h in hosts:
+            cur = list(table.get(h, ()))
+            for x in hosts:
+                if x != h and x not in cur:
+                    cur.append(x)
+            table[h] = tuple(cur)
+
+    # 东财历史K线/资金流: push2his 及数字镜像, 最后再退到普通 push2
+    his = ("push2his.eastmoney.com", "1.push2his.eastmoney.com",
+           "2.push2his.eastmoney.com", "3.push2his.eastmoney.com",
+           "7.push2his.eastmoney.com", "10.push2his.eastmoney.com",
+           "82.push2his.eastmoney.com", "push2.eastmoney.com",
+           "82.push2.eastmoney.com", "push2delay.eastmoney.com")
+    add_group(his)
+    # 东财实时/列表行情: push2 数字镜像(push2his 也能响应 ulist/clist)
+    push = ("push2.eastmoney.com", "82.push2.eastmoney.com",
+            "7.push2.eastmoney.com", "10.push2.eastmoney.com",
+            "push2delay.eastmoney.com", "push2his.eastmoney.com")
+    add_group(push)
+    # 东财 F10 / 数据中心
+    add_group(("emweb.securities.eastmoney.com", "emweb.eastmoney.com"))
+    add_group(("datacenter-web.eastmoney.com", "datacenter.eastmoney.com"))
+    # 新浪财经(vip / money 两套域名都可用)
+    add_group(("vip.stock.finance.sina.com.cn", "money.finance.sina.com.cn"))
+    # 腾讯日K(proxy.finance.qq.com/ifzqgtimg 由 _expand_alias_urls 另行拼接)
+    add_group(("web.ifzq.gtimg.cn", "ifzq.gtimg.cn"))
+    # 腾讯行情
+    add_group(("qt.gtimg.cn", "sqt.gtimg.cn", "web.sqt.gtimg.cn"))
+    # Binance 公有行情: data-api.binance.vision 无地区限制, 作为主/备切换
+    add_group(("data-api.binance.vision", "api.binance.com", "api1.binance.com",
+               "api2.binance.com", "api3.binance.com", "api4.binance.com"))
+    # OKX
+    add_group(("www.okx.com", "aws.okx.com"))
+    # Yahoo: 主域名 + query2 镜像 + FINA_YAHOO_BASE 自定义地址
+    yh = []
+    custom = (urllib.parse.urlsplit(YAHOO_BASE).hostname or "").lower()
+    for h in (custom, "query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        if h and h not in yh:
+            yh.append(h)
+    add_group(tuple(yh))
+    return table
+
+
+_HOST_ALIASES = _build_host_aliases()
+_HOST_DOWN_LOCK = threading.Lock()
+_HOST_DOWN_UNTIL = {}
+_HOST_DOWN_SECONDS = 60.0
+
+
+def _expand_alias_urls(url):
+    """主地址在前, 备用镜像在后; 腾讯行情代理使用不同路径前缀。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return [url]
+    host = (parts.hostname or "").lower()
+    if not host:
+        return [url]
+    out = [url]
+    seen = {url}
+    for alt in _HOST_ALIASES.get(host, ()):
+        u = urllib.parse.urlunsplit((parts.scheme, alt, parts.path,
+                                     parts.query, parts.fragment))
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    if host in ("web.ifzq.gtimg.cn", "ifzq.gtimg.cn"):
+        u = urllib.parse.urlunsplit(("https", "proxy.finance.qq.com",
+                                     "/ifzqgtimg" + parts.path,
+                                     parts.query, parts.fragment))
+        if u not in seen:
+            out.append(u)
+    return out
+
+
+def _host_available(host, now):
+    with _HOST_DOWN_LOCK:
+        return _HOST_DOWN_UNTIL.get(host, 0.0) <= now
+
+
+def _host_mark(host, ok):
+    if host not in _HOST_ALIASES and host != "proxy.finance.qq.com":
+        return
+    with _HOST_DOWN_LOCK:
+        if ok:
+            _HOST_DOWN_UNTIL.pop(host, None)
+        else:
+            _HOST_DOWN_UNTIL[host] = time.time() + _HOST_DOWN_SECONDS
 
 
 _TLS = threading.local()
@@ -910,16 +1030,18 @@ def _keepalive_get(url, headers, timeout=10):
         pool.pop(key, None)
     if status >= 300:
         raise urllib.error.HTTPError(url, status, reason, rh, None)
-    return data
+    return _maybe_gunzip(data)
 
 
-def _http(url, headers, timeout=10):
+def _http_one(url, headers, timeout):
     global _DIRECT_OPENER
     req = urllib.request.Request(url, headers=headers)
     if _is_domestic(url) or not _proxy_usable():
         # 国内直连: 优先复用 TLS 连接, 失败再回退 urllib
         try:
             return _keepalive_get(url, headers, timeout)
+        except urllib.error.HTTPError:
+            raise
         except Exception:
             pass
         if _DIRECT_OPENER is None:
@@ -928,6 +1050,60 @@ def _http(url, headers, timeout=10):
             return resp.read()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+def _ordered_urls(url):
+    urls = _expand_alias_urls(url)
+    if len(urls) <= 1:
+        return urls
+    now = time.time()
+    alive = [u for u in urls if _host_available(
+        (urllib.parse.urlsplit(u).hostname or "").lower(), now)]
+    # 全部处于冷却时只探测原地址, 避免离线环境下每次请求逐个超时
+    return alive if alive else [urls[0]]
+
+
+def _http(url, headers, timeout=10):
+    """GET 并自动在主/备用域名间切换; 返回解压后的字节。"""
+    ordered = _ordered_urls(url)
+    started = time.time()
+    budget = timeout * 2.0 + 2.0 if len(ordered) > 1 else timeout + 2.0
+    last_err = None
+    for i, u in enumerate(ordered):
+        if i > 0 and time.time() - started > budget:
+            break
+        host = (urllib.parse.urlsplit(u).hostname or "").lower()
+        try:
+            data = _http_one(u, headers, timeout)
+        except Exception as e:
+            last_err = e
+            _host_mark(host, False)
+            continue
+        _host_mark(host, True)
+        return _maybe_gunzip(data)
+    raise last_err if last_err is not None else RuntimeError("http failed")
+
+
+def _http_json(url, headers, timeout=10):
+    """GET 并按 JSON 解析; 返回非 JSON(例如被劫持的 HTML 页)时切换备用域名。"""
+    ordered = _ordered_urls(url)
+    started = time.time()
+    budget = timeout * 2.0 + 2.0 if len(ordered) > 1 else timeout + 2.0
+    last_err = None
+    for i, u in enumerate(ordered):
+        if i > 0 and time.time() - started > budget:
+            break
+        host = (urllib.parse.urlsplit(u).hostname or "").lower()
+        try:
+            raw = _maybe_gunzip(_http_one(u, headers, timeout))
+            data = json.loads(raw.decode("utf-8-sig", "replace"))
+        except Exception as e:
+            last_err = e
+            _host_mark(host, False)
+            continue
+        _host_mark(host, True)
+        return data
+    raise last_err if last_err is not None else RuntimeError("http json failed")
 
 
 def _to_float(x, default=None):
@@ -1087,8 +1263,68 @@ def _emit(progress_cb, stage, done, total, msg):
 # 数据抓取与缓存
 # ---------------------------------------------------------------------------
 
+def _fetch_em_universe(limit=300, exclude_st=True, node="hs_a", market="a"):
+    """新浪列表不可用时的备用股票池: 东财 clist(多镜像自动切换)。"""
+    fs = EM_ETF_FS if node == "etf_hq_fund" else EM_A_FS
+    out = []
+    seen = set()
+    page = 1
+    max_page = max(2, int(limit / 100) + 3)
+    while len(out) < limit and page <= max_page:
+        try:
+            data = _http_json(EM_CLIST_URL.format(page=page, fs=fs),
+                              UA, timeout=12)
+        except Exception:
+            break
+        rows = (data.get("data") or {}).get("diff") or []
+        if not rows:
+            break
+        for r in rows:
+            code = str(r.get("f12") or "").strip()
+            if not code:
+                continue
+            sym = _a_symbol(code)
+            if not sym or sym in seen:
+                continue
+            name = str(r.get("f14") or "")
+            if exclude_st and ("ST" in name.upper() or "退" in name):
+                continue
+            if node == "etf_hq_fund" and any(
+                    k in name for k in ("货币", "日利", "短融", "现金", "债", "添益",
+                                       "理财", "保证金", "快线", "国开", "政金")):
+                continue
+            price = _to_float(r.get("f2"))
+            amount = _to_float(r.get("f6"))
+            if price is None or price <= 0 or amount is None or amount <= 0:
+                continue
+            seen.add(sym)
+            vol = _to_float(r.get("f5"), 0) or 0
+            out.append({
+                "symbol": sym,
+                "code": code,
+                "name": name,
+                "price": price,
+                "pct": _to_float(r.get("f3")),
+                "amount": amount,
+                "turnover": _to_float(r.get("f8")),
+                "high": _to_float(r.get("f15")),
+                "low": _to_float(r.get("f16")),
+                "open": _to_float(r.get("f17")),
+                "volume": vol * 100.0,          # 东财为手, 统一成股
+                "mktcap": (_to_float(r.get("f20"), 0) or 0) / 1e4,   # 万元
+                "float_cap": (_to_float(r.get("f21"), 0) or 0) / 1e4,
+                "market": market,
+            })
+            if len(out) >= limit:
+                break
+        if len(rows) < 100:
+            break
+        page += 1
+    return out
+
+
 def fetch_sina_universe(limit=300, exclude_st=True, node="hs_a", market="a"):
-    """成交额降序的 A 股/ETF 池。"""
+    """成交额降序的 A 股/ETF 池; 新浪主机不可用时自动切换东财列表。"""
     out = []
     seen = set()
     page = 1
@@ -1096,8 +1332,7 @@ def fetch_sina_universe(limit=300, exclude_st=True, node="hs_a", market="a"):
     while len(out) < limit and page <= max_page:
         url = SINA_LIST_URL.format(page=page, num=100, node=node)
         try:
-            raw = _http(url, SINA_HDR, timeout=12)
-            arr = json.loads(raw.decode("utf-8", "replace"))
+            arr = _http_json(url, SINA_HDR, timeout=12)
         except Exception:
             break
         if not arr:
@@ -1137,6 +1372,9 @@ def fetch_sina_universe(limit=300, exclude_st=True, node="hs_a", market="a"):
             if len(out) >= limit:
                 break
         page += 1
+    if not out:
+        out = _fetch_em_universe(limit, exclude_st=exclude_st,
+                                 node=node, market=market)
     return out
 
 
@@ -1169,8 +1407,8 @@ def _parse_bars(arr, today_str, before_close):
 
 def _fetch_tencent_bars(symbol, n):
     try:
-        raw = _http(KLINE_URL.format(sym=symbol, n=n), KLINE_HDR, timeout=10)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(KLINE_URL.format(sym=symbol, n=n),
+                          KLINE_HDR, timeout=10)
         node = (data.get("data") or {}).get(symbol) or {}
         arr = node.get("qfqday") or node.get("day") or []
         today, minutes = _bj_now()
@@ -1182,8 +1420,8 @@ def _fetch_tencent_bars(symbol, n):
 def _fetch_sina_bars(symbol, n):
     """腾讯限流时的回退源。新浪日K为不复权价, 成交量按股/100 统一成手。"""
     try:
-        raw = _http(SINA_KLINE_URL.format(sym=symbol, n=n), SINA_HDR, timeout=10)
-        arr = json.loads(raw.decode("utf-8", "replace"))
+        arr = _http_json(SINA_KLINE_URL.format(sym=symbol, n=n),
+                         SINA_HDR, timeout=10)
         if not isinstance(arr, list):
             return []
         rows = []
@@ -1205,6 +1443,27 @@ def _fetch_sina_bars(symbol, n):
         return []
 
 
+def _fetch_em_a_bars(symbol, n):
+    """A股/ETF 日K 的第三备用源: 东财 push2his(前复权)。"""
+    try:
+        data = _http_json(EM_KLINE_URL.format(secid=flow_secid(symbol),
+                                              n=max(10, int(n))), UA, timeout=12)
+        rows = []
+        for line in (data.get("data") or {}).get("klines") or []:
+            p = str(line).split(",")
+            if len(p) < 6:
+                continue
+            try:
+                rows.append((p[0][:10], float(p[1]), float(p[2]),
+                             float(p[3]), float(p[4]), float(p[5])))
+            except (TypeError, ValueError):
+                continue
+        today, minutes = _bj_now()
+        return _parse_bars(rows, today, minutes < 15 * 60 + 10)
+    except Exception:
+        return []
+
+
 def _fetch_bars_with_source(symbol, n, prefer_tencent=True, throttle=True):
     if prefer_tencent:
         if throttle:
@@ -1217,6 +1476,9 @@ def _fetch_bars_with_source(symbol, n, prefer_tencent=True, throttle=True):
     bars = _fetch_sina_bars(symbol, n)
     if bars:
         return bars, "sina", False
+    bars = _fetch_em_a_bars(symbol, n)
+    if bars:
+        return bars, "eastmoney", False
     return [], "", False
 
 
@@ -1226,10 +1488,7 @@ def fetch_daily_bars(symbol, n=320):
     return bars
 
 
-def fetch_crypto_universe(limit=120):
-    """Binance USDT 现货按 24h 成交额排序, 过滤稳定币/杠杆代币。"""
-    raw = _http(BINANCE_ALL_URL, UA, timeout=20)
-    arr = json.loads(raw.decode("utf-8", "replace"))
+def _crypto_universe_rows(arr, limit):
     rows = []
     for x in arr if isinstance(arr, list) else []:
         pair = str(x.get("symbol") or "")
@@ -1258,11 +1517,58 @@ def fetch_crypto_universe(limit=120):
     return rows[:limit]
 
 
+def _fetch_crypto_universe_okx(limit=120):
+    """Binance 公有行情不可达时的备用: OKX 现货 tickers。"""
+    try:
+        data = _http_json(OKX_TICKERS_URL, UA, timeout=15)
+    except Exception:
+        return []
+    rows = []
+    for x in data.get("data") or []:
+        inst = str(x.get("instId") or "").upper()
+        if not inst.endswith("-USDT"):
+            continue
+        base = inst[:-5]
+        if not base or base in CRYPTO_STABLE:
+            continue
+        lev = False
+        for suf in ("UP", "DOWN", "BULL", "BEAR", "3L", "3S"):
+            if base.endswith(suf) and len(base) - len(suf) >= 2:
+                lev = True
+                break
+        if lev:
+            continue
+        price = _to_float(x.get("last"))
+        open24 = _to_float(x.get("open24h"))
+        qv = _to_float(x.get("volCcy24h")) or _to_float(x.get("vol24h"))
+        if price is None or price <= 0 or not qv or qv < 5e6:
+            continue
+        pct = ((price / open24 - 1.0) * 100.0) if open24 else None
+        rows.append({
+            "symbol": "cr" + base + "USDT", "code": base, "name": base,
+            "price": price, "pct": pct, "amount": qv,
+            "turnover": None, "market": "crypto",
+        })
+    rows.sort(key=lambda r: r["amount"], reverse=True)
+    return rows[:limit]
+
+
+def fetch_crypto_universe(limit=120):
+    """Binance USDT 现货按 24h 成交额排序; Binance 不可达时自动回退 OKX。"""
+    try:
+        arr = _http_json(BINANCE_ALL_URL, UA, timeout=20)
+    except Exception:
+        arr = []
+    rows = _crypto_universe_rows(arr, limit)
+    if not rows:
+        rows = _fetch_crypto_universe_okx(limit)
+    return rows
+
+
 def _fetch_crypto_bars_src(pair, n=320):
     today = time.strftime("%Y-%m-%d", time.gmtime())
     try:
-        raw = _http(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=10)
-        arr = json.loads(raw.decode("utf-8", "replace"))
+        arr = _http_json(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=10)
         rows = []
         for k in arr if isinstance(arr, list) else []:
             if not isinstance(k, (list, tuple)) or len(k) < 6:
@@ -1295,8 +1601,7 @@ def _fetch_crypto_bars_src(pair, n=320):
         pass
     try:
         inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
-        raw = _http(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=10)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=10)
         rows = []
         for k in (data.get("data") or []):
             if len(k) < 6:
@@ -1363,17 +1668,19 @@ def _src_mark(name, ok):
             _SRC_STATE[name] = [0, 0.0]
         else:
             fails += 1
-            _SRC_STATE[name] = [fails, time.time() + _SRC_TTL if fails >= 2 else off]
+            # 连续失败后短暂熔断 60 秒(而非 10 分钟), 网络恢复后能尽快重新启用
+            _SRC_STATE[name] = [fails, time.time() + 60.0 if fails >= 2 else off]
 
 
 _YAHOO_PROBE = {"ts": 0.0, "ok": None}
 
 
 def _yahoo_probe():
-    """探测 Yahoo 是否真的可用(代理开/关都适用); 两次失败才熔断 10 分钟。"""
+    """探测 Yahoo 是否真的可用(代理开/关都适用); 失败 60 秒后可重试, 避免联网瞬间误判长期无数据。"""
     now = time.time()
     if _YAHOO_PROBE["ok"] is not None and now - _YAHOO_PROBE["ts"] < _SRC_TTL:
-        return _YAHOO_PROBE["ok"]
+        if _YAHOO_PROBE["ok"] or now - _YAHOO_PROBE["ts"] < 60.0:
+            return _YAHOO_PROBE["ok"]
     ok = False
     for _ in range(2):
         try:
@@ -1385,7 +1692,7 @@ def _yahoo_probe():
             ok = False
     _YAHOO_PROBE.update(ts=now, ok=ok)
     with _SRC_LOCK:
-        _SRC_STATE["yahoo"] = [0, 0.0] if ok else [2, now + _SRC_TTL]
+        _SRC_STATE["yahoo"] = [0, 0.0] if ok else [2, now + 60.0]
     return ok
 
 
@@ -1401,8 +1708,7 @@ def _fetch_us_universe_em(limit=150):
     max_page = max(2, limit // 100 + 3)
     while len(out) < limit and page <= max_page:
         try:
-            raw = _http(EM_US_LIST_URL.format(page=page), UA, timeout=12)
-            data = json.loads(raw.decode("utf-8", "replace"))
+            data = _http_json(EM_US_LIST_URL.format(page=page), UA, timeout=12)
         except Exception:
             break
         rows = (data.get("data") or {}).get("diff") or []
@@ -1450,6 +1756,36 @@ def _fetch_us_universe_em(limit=150):
     return out[:limit]
 
 
+def _parse_em_kline_lines(data, n=None):
+    rows = []
+    for line in (data or {}).get("klines") or []:
+        p = str(line).split(",")
+        if len(p) < 6:
+            continue
+        try:
+            date = p[0][:10]
+            o, c, h, l, v = (float(p[1]), float(p[2]), float(p[3]),
+                             float(p[4]), float(p[5]))
+        except (TypeError, ValueError):
+            continue
+        if c <= 0:
+            continue
+        rows.append((date, o, c, h, l, v))
+    return rows[-n:] if n else rows
+
+
+def _fetch_em_kline_secid(secid, n=320):
+    """东财通用日K(前复权), secid 形如 1.600519 / 116.00700 / 105.AAPL。"""
+    if not secid:
+        return []
+    try:
+        data = _http_json(EM_KLINE_URL.format(secid=secid, n=max(10, int(n))),
+                          UA, timeout=12)
+        return _parse_em_kline_lines(data.get("data") or {}, n)
+    except Exception:
+        return []
+
+
 def _fetch_em_us_bars(code, n=320, market_id=None, em_code=None):
     """东方财富美股日K(前复权), 代码 BRK.B -> BRK_B。"""
     raw_code = em_code or str(code).replace(".", "_").upper()
@@ -1460,52 +1796,18 @@ def _fetch_em_us_bars(code, n=320, market_id=None, em_code=None):
         if m not in ids:
             ids.append(m)
     for m in ids:
-        try:
-            raw = _http(EM_KLINE_URL.format(secid=f"{m}.{raw_code}",
-                                            n=max(10, int(n))), UA, timeout=12)
-            data = json.loads(raw.decode("utf-8", "replace")).get("data") or {}
-            rows = []
-            for line in data.get("klines") or []:
-                p = str(line).split(",")
-                if len(p) < 6:
-                    continue
-                try:
-                    date = p[0][:10]
-                    o, c, h, l, v = (float(p[1]), float(p[2]), float(p[3]),
-                                     float(p[4]), float(p[5]))
-                except (TypeError, ValueError):
-                    continue
-                if c <= 0:
-                    continue
-                rows.append((date, o, c, h, l, v))
-            if rows:
-                _EM_US_MARKET[code] = m
-                return rows[-n:]
-        except Exception:
-            continue
+        rows = _fetch_em_kline_secid(f"{m}.{raw_code}", n)
+        if rows:
+            _EM_US_MARKET[code] = m
+            return rows
     return []
 
 
 def _fetch_em_index_bars(n=320):
     for secid in EM_US_INDEX_SECIDS:
-        try:
-            raw = _http(EM_KLINE_URL.format(secid=secid, n=max(10, int(n))),
-                        UA, timeout=12)
-            data = json.loads(raw.decode("utf-8", "replace")).get("data") or {}
-            rows = []
-            for line in data.get("klines") or []:
-                p = str(line).split(",")
-                if len(p) < 6:
-                    continue
-                try:
-                    rows.append((p[0][:10], float(p[1]), float(p[2]),
-                                 float(p[3]), float(p[4]), float(p[5])))
-                except (TypeError, ValueError):
-                    continue
-            if rows:
-                return rows[-n:]
-        except Exception:
-            continue
+        rows = _fetch_em_kline_secid(secid, n)
+        if rows:
+            return rows
     return []
 
 
@@ -1516,8 +1818,7 @@ def _yahoo_screener_rows(start, count=250):
            "Accept": "application/json, text/plain, */*"}
     url = YAHOO_SCREENER_URL.format(count=count, start=start)
     try:
-        raw = _http(url, hdr, timeout=8)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(url, hdr, timeout=8)
         res = (data.get("finance") or {}).get("result") or []
         _src_mark("yahoo", True)
         return (res[0].get("quotes") or []) if res else []
@@ -1533,8 +1834,7 @@ def _fetch_us_universe_nasdaq(limit=150):
     hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://www.nasdaq.com/",
            "Accept": "application/json, text/plain, */*"}
     try:
-        raw = _http(NASDAQ_SCREENER_URL, hdr, timeout=12)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(NASDAQ_SCREENER_URL, hdr, timeout=12)
         _src_mark("nasdaq", True)
     except Exception:
         _src_mark("nasdaq", False)
@@ -1632,9 +1932,9 @@ def _yahoo_daily_bars(sym, n=320):
     url_sym = urllib.parse.quote(str(sym).replace(".", "-"), safe="")
     rng = "6mo" if n <= 60 else "2y"
     try:
-        raw = _http(YAHOO_DAILY_URL.format(sym=url_sym, rng=rng), UA, timeout=8)
-        res = ((json.loads(raw.decode("utf-8", "replace")).get("chart") or {})
-               .get("result") or [])
+        data = _http_json(YAHOO_DAILY_URL.format(sym=url_sym, rng=rng),
+                          UA, timeout=8)
+        res = ((data.get("chart") or {}).get("result") or [])
     except Exception:
         _src_mark("yahoo", False)
         return []
@@ -1675,9 +1975,8 @@ def _nasdaq_daily_bars(sym, n=320):
     hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://www.nasdaq.com/",
            "Accept": "application/json, text/plain, */*"}
     try:
-        raw = _http(NASDAQ_HIST_URL.format(sym=sym, fromdate=fromdate, n=n),
-                    hdr, timeout=10)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(NASDAQ_HIST_URL.format(sym=sym, fromdate=fromdate, n=n),
+                          hdr, timeout=10)
     except Exception:
         _src_mark("nasdaq", False)
         return []
@@ -1827,8 +2126,17 @@ def fetch_universe_bars(symbols, n=320, cache=None, workers=4,
                 return sym, [tuple(r) for r in entry.get("rows") or []], entry.get("src") or "tencent", True
             except Exception:
                 pass
+        if entry and entry.get("rows"):
+            try:
+                stale_rows = [tuple(r) for r in entry.get("rows") or []]
+            except Exception:
+                stale_rows = []
+        else:
+            stale_rows = []
         miss = cache["miss"].get(sym)
         if miss and now - float(miss) < MISS_TTL:
+            if stale_rows:
+                return sym, stale_rows, entry.get("src") or "cache", True
             return sym, [], "", False
         _check(cancel_event)
         with throttle_lock:
@@ -1865,6 +2173,10 @@ def fetch_universe_bars(symbols, n=320, cache=None, workers=4,
             }
             cache["miss"].pop(sym, None)
             return sym, bars, src, False
+        # 实时源全部失败时, 用缓存里已有的旧K线兜底(不刷新 ts, 10 分钟内不重复打接口)
+        if stale_rows:
+            cache["miss"][sym] = time.time()
+            return sym, stale_rows, entry.get("src") or "cache", True
         cache["miss"][sym] = time.time()
         return sym, [], "", False
 

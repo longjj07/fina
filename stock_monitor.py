@@ -8,7 +8,8 @@ A股 / 港股 / 美股 桌面看盘 + A股选股器 (零依赖: Python 标准库
   - 美股数据:      Nasdaq summary/historical + Yahoo chart/news + SEC 财务
   - 加密货币:      Binance 24h ticker/日K/逐笔 (主) + OKX 回退
   - 选股器:        新浪 A股全市场列表 + 东财批量量比/换手, 腾讯单只回退
-  - 历史日K:       腾讯 fqkline -> 新浪 -> Yahoo(港美股兜底)
+  - 历史日K:       腾讯 fqkline -> 新浪 -> 东财 kline (美股: Yahoo -> 腾讯 -> 新浪 -> Nasdaq -> 东财)
+  所有数据源均带备用域名/镜像自动切换, 主地址不可用时自动回退, 详见 README「数据源」。
   - 分笔成交:      腾讯(A股) / 东财(港美股) / Binance(加密) / Yahoo 1分钟分时
   - 综合评估:      基本面(腾讯估值字段) + 24h消息面 + K线技术面 + 买入区间
   - 因子选股:      factor_engine.py (个股/ETF/加密货币, RankIC/ICIR + 次日标注)
@@ -84,10 +85,10 @@ INDEXES = [
 
 MARKET_LABEL = {"us": "美股", "sh": "沪A", "sz": "深A", "bj": "北A", "hk": "港股", "cr": "加密货币"}
 
-BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/24hr?symbols={symbols}"
-BINANCE_KLINES_URL = ("https://api.binance.com/api/v3/klines?"
+BINANCE_TICKER_URL = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols={symbols}"
+BINANCE_KLINES_URL = ("https://data-api.binance.vision/api/v3/klines?"
                       "symbol={sym}&interval=1d&limit={n}")
-BINANCE_TRADES_URL = "https://api.binance.com/api/v3/trades?symbol={sym}&limit={n}"
+BINANCE_TRADES_URL = "https://data-api.binance.vision/api/v3/trades?symbol={sym}&limit={n}"
 OKX_TICKERS_URL = "https://www.okx.com/api/v5/market/tickers?instType=SPOT"
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles?instId={inst}&bar=1D&limit={n}"
 OKX_TRADES_URL = "https://www.okx.com/api/v5/market/trades?instId={inst}&limit={n}"
@@ -284,6 +285,16 @@ def fetch_quotes_auto(items):
                     out[key] = q
                     if src in fallback:
                         fallback[src] += 1
+    # 腾讯也没补上的 A/ETF/港股/美股再用东财批量快照兜底
+    still = [(k, t) for k, _s, t in items if k not in out]
+    if still:
+        try:
+            em_items = [(k, em_quote_candidates(t)) for k, t in still]
+            for k, q in fetch_em_quotes(em_items).items():
+                out[k] = q
+                fallback["eastmoney"] += 1
+        except Exception:
+            pass
     return out, {"sina": len(out) - sum(fallback.values()), **fallback}
 
 
@@ -359,27 +370,45 @@ _HOST_OK_CACHE = {}
 
 
 def _host_reachable(url, ttl=300.0):
-    """快速判断海外源主机是否可达(1 秒 TCP 探测), 不可达时跳过以避免长超时。"""
+    """快速判断海外源主机是否可达(1 秒 TCP 探测), 不可达时跳过以避免长超时。
+    主域名不可达时检查备用镜像域名, 任一可达即继续尝试。"""
     host = urllib.parse.urlsplit(url).hostname
     if not host:
         return False
+    hosts = [host]
+    if factor_engine is not None and hasattr(factor_engine, "_expand_alias_urls"):
+        try:
+            for u in factor_engine._expand_alias_urls(url)[1:]:
+                h = urllib.parse.urlsplit(u).hostname
+                if h and h not in hosts:
+                    hosts.append(h)
+        except Exception:
+            pass
     now = time.time()
-    hit = _HOST_OK_CACHE.get(host)
-    if hit and now - hit[0] < ttl:
-        return hit[1]
-    ok = False
-    try:
-        with socket.create_connection((host, 443), timeout=1.0):
-            ok = True
-    except Exception:
-        ok = False
-    _HOST_OK_CACHE[host] = (now, ok)
-    return ok
+    first_cache = None
+    for i, h in enumerate(hosts):
+        hit = _HOST_OK_CACHE.get(h)
+        if hit and now - hit[0] < (ttl if hit[1] else 30.0):
+            ok = hit[1]
+        else:
+            try:
+                with socket.create_connection((h, 443), timeout=1.0):
+                    ok = True
+            except Exception:
+                ok = False
+            _HOST_OK_CACHE[h] = (now, ok)
+        if i == 0:
+            first_cache = ok
+        if ok:
+            return True
+    _HOST_OK_CACHE[host] = (now, bool(first_cache))
+    return bool(first_cache)
 
 
 # 海外源熔断: TCP 能连通但 HTTP 403/超时的源, 失败后暂停 10 分钟
 _INTL_STATE = {}
 _INTL_TTL = 600.0
+_INTL_FAIL_TTL = 120.0
 _INTL_LOCK = threading.Lock()
 
 
@@ -391,7 +420,7 @@ def _intl_ok(name):
 
 def _intl_mark(name, ok):
     with _INTL_LOCK:
-        _INTL_STATE[name] = 0.0 if ok else time.time() + _INTL_TTL
+        _INTL_STATE[name] = 0.0 if ok else time.time() + _INTL_FAIL_TTL
 
 
 # 海外源可用性探测: 访问一次小样本, 失败则本机视为不可用, 10 分钟内直接跳过
@@ -400,7 +429,7 @@ _OVERSEAS_PROBES = {
     "yahoo": YAHOO_BASE + "/v8/finance/chart/SPY?interval=1d&range=1d",
     "nasdaq": NASDAQ_SUMMARY_URL.format(sym="AAPL"),
     "sec": "https://data.sec.gov/api/xbrl/companyconcept/CIK0000320193/us-gaap/Revenues.json",
-    "binance": "https://api.binance.com/api/v3/ping",
+    "binance": "https://data-api.binance.vision/api/v3/ping",
     "okx": "https://www.okx.com/api/v5/public/time",
 }
 
@@ -408,8 +437,10 @@ _OVERSEAS_PROBES = {
 def _overseas_ok(name):
     now = time.time()
     hit = _OVERSEAS_STATE.get(name)
-    if hit and now - hit[0] < 600:
-        return hit[1]
+    if hit:
+        # 可用状态缓存 10 分钟; 不可用只缓存 60 秒, 避免开机/联网瞬间误判后长期无数据
+        if now - hit[0] < (600.0 if hit[1] else 60.0):
+            return hit[1]
     url = _OVERSEAS_PROBES.get(name)
     ok = False
     if url:
@@ -457,11 +488,14 @@ def _is_domestic(url):
 
 
 def _http(url, headers, timeout=8):
+    """GET 并自动在主/备用域名间切换(与 factor_engine 共用主机冷却表)。"""
+    if factor_engine is not None and hasattr(factor_engine, "_http"):
+        return factor_engine._http(url, headers, timeout)
     global _DIRECT_OPENER
     req = urllib.request.Request(url, headers=headers)
     if _is_domestic(url) or not _proxy_usable():
         # 国内直连: 复用 factor_engine 的线程本地 TLS 连接, 失败回退 urllib
-        if factor_engine is not None:
+        if factor_engine is not None and hasattr(factor_engine, "_keepalive_get"):
             try:
                 return factor_engine._keepalive_get(url, headers, timeout)
             except Exception:
@@ -469,9 +503,20 @@ def _http(url, headers, timeout=8):
         if _DIRECT_OPENER is None:
             _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with _DIRECT_OPENER.open(req, timeout=timeout) as r:
-            return r.read()
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+            data = r.read()
+    else:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read()
+    if factor_engine is not None and hasattr(factor_engine, "_maybe_gunzip"):
+        return factor_engine._maybe_gunzip(data)
+    return data
+
+
+def _http_json(url, headers, timeout=8):
+    """GET + JSON 解析; 返回 HTML/非 JSON 时继续尝试备用域名。"""
+    if factor_engine is not None and hasattr(factor_engine, "_http_json"):
+        return factor_engine._http_json(url, headers, timeout)
+    return json.loads(_http(url, headers, timeout).decode("utf-8", "replace"))
 
 
 def to_float(x, nd=2):
@@ -721,8 +766,7 @@ def _fetch_em_quote_rows(secids):
     for i in range(0, len(uniq), 80):
         batch = uniq[i:i + 80]
         try:
-            raw = _http(EM_ULIST_URL.format(secids=",".join(batch)), EM_HDR, timeout=6)
-            data = json.loads(raw.decode("utf-8", "replace"))
+            data = _http_json(EM_ULIST_URL.format(secids=",".join(batch)), EM_HDR, timeout=6)
         except Exception:
             _EM_QUOTE_OFF_UNTIL = time.time() + _EM_OFF_TTL
             break
@@ -865,8 +909,7 @@ def fetch_crypto_quotes(raw_symbols):
     if _overseas_ok("binance"):
         try:
             sym_json = urllib.parse.quote(json.dumps(list(pairs), separators=(",", ":")))
-            raw = _http(BINANCE_TICKER_URL.format(symbols=sym_json), UA, timeout=8)
-            arr = json.loads(raw.decode("utf-8", "replace"))
+            arr = _http_json(BINANCE_TICKER_URL.format(symbols=sym_json), UA, timeout=8)
             for row in arr if isinstance(arr, list) else []:
                 pair = str(row.get("symbol") or "")
                 source_raw = pairs.get(pair)
@@ -880,8 +923,7 @@ def fetch_crypto_quotes(raw_symbols):
     missing = [p for p, raw in pairs.items() if raw not in out]
     if missing and _overseas_ok("okx"):
         try:
-            raw = _http(OKX_TICKERS_URL, UA, timeout=8)
-            data = json.loads(raw.decode("utf-8", "replace"))
+            data = _http_json(OKX_TICKERS_URL, UA, timeout=8)
             okx = {}
             for row in (data.get("data") or []):
                 inst = str(row.get("instId") or "")
@@ -919,8 +961,7 @@ def fetch_crypto_bars(pair, n=320):
     """Binance 日K(UTC); 失败回退 OKX。去掉当日未收盘 bar。"""
     today = time.strftime("%Y-%m-%d", time.gmtime())
     try:
-        raw = _http(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=8)
-        arr = json.loads(raw.decode("utf-8", "replace"))
+        arr = _http_json(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=8)
         bars = []
         for k in arr if isinstance(arr, list) else []:
             if not isinstance(k, (list, tuple)) or len(k) < 6:
@@ -940,8 +981,7 @@ def fetch_crypto_bars(pair, n=320):
         pass
     try:
         inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
-        raw = _http(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=8)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=8)
         bars = []
         for k in (data.get("data") or []):
             if len(k) < 6:
@@ -963,9 +1003,8 @@ def fetch_crypto_bars(pair, n=320):
 
 def fetch_crypto_trades(pair, n=50):
     try:
-        raw = _http(BINANCE_TRADES_URL.format(sym=pair, n=max(20, min(100, n))),
-                    UA, timeout=8)
-        arr = json.loads(raw.decode("utf-8", "replace"))
+        arr = _http_json(BINANCE_TRADES_URL.format(sym=pair, n=max(20, min(100, n))),
+                         UA, timeout=8)
         rows = []
         for i, t in enumerate(arr if isinstance(arr, list) else []):
             price = _raw_float(t.get("price"))
@@ -986,9 +1025,8 @@ def fetch_crypto_trades(pair, n=50):
         pass
     try:
         inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
-        raw = _http(OKX_TRADES_URL.format(inst=inst, n=max(20, min(100, n))),
-                    UA, timeout=8)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(OKX_TRADES_URL.format(inst=inst, n=max(20, min(100, n))),
+                          UA, timeout=8)
         rows = []
         for i, t in enumerate(data.get("data") or []):
             price = _raw_float(t.get("px"))
@@ -1076,8 +1114,7 @@ def fetch_nasdaq_summary(sym):
     try:
         hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://www.nasdaq.com/",
                "Accept": "application/json, text/plain, */*"}
-        raw = _http(NASDAQ_SUMMARY_URL.format(sym=sym), hdr, timeout=8)
-        sd = (json.loads(raw.decode("utf-8", "replace")).get("data") or {}).get("summaryData") or {}
+        sd = (_http_json(NASDAQ_SUMMARY_URL.format(sym=sym), hdr, timeout=8).get("data") or {}).get("summaryData") or {}
         low52, high52 = _split_52((sd.get("FiftTwoWeekHighLow") or {}).get("value"))
         out = {
             "sector": (sd.get("Sector") or {}).get("value"),
@@ -1112,8 +1149,7 @@ def fetch_nasdaq_daily(sym, n=120):
                                  time.localtime(time.time() - max(60, n * 2) * 86400))
         hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://www.nasdaq.com/",
                "Accept": "application/json, text/plain, */*"}
-        raw = _http(NASDAQ_HIST_URL.format(sym=sym, fromdate=fromdate, n=n), hdr, timeout=8)
-        rows = (((json.loads(raw.decode("utf-8", "replace")).get("data") or {})
+        rows = (((_http_json(NASDAQ_HIST_URL.format(sym=sym, fromdate=fromdate, n=n), hdr, timeout=8).get("data") or {})
                  .get("tradesTable") or {}).get("rows") or [])
         bars = []
         for r in rows:
@@ -1147,8 +1183,7 @@ def fetch_yahoo_news(sym, n=6):
     if hit and time.time() - hit[0] < 300:
         return hit[1][:n]
     try:
-        raw = _http(YAHOO_SEARCH_URL.format(sym=sym, n=max(3, n)), UA, timeout=10)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(YAHOO_SEARCH_URL.format(sym=sym, n=max(3, n)), UA, timeout=10)
         out = []
         for it in data.get("news") or []:
             ts = it.get("providerPublishTime")
@@ -1173,8 +1208,7 @@ def fetch_yahoo_quote(sym):
             or not _intl_ok("yahoo") or not _overseas_ok("yahoo")):
         return None
     try:
-        raw = _http(YAHOO_CHART_URL.format(sym=sym), UA, timeout=8)
-        res = ((json.loads(raw.decode("utf-8", "replace")).get("chart") or {})
+        res = ((_http_json(YAHOO_CHART_URL.format(sym=sym), UA, timeout=8).get("chart") or {})
                .get("result") or [])
         if not res:
             return None
@@ -1219,8 +1253,7 @@ def _em_us_secid(code):
     sid = _EM_US_SECID_CACHE.get(raw)
     if sid:
         try:
-            raw_b = _http(EM_US_DETAIL_URL.format(secid=sid), EM_HDR, timeout=5)
-            data = json.loads(raw_b.decode("utf-8", "replace")).get("data") or {}
+            data = _http_json(EM_US_DETAIL_URL.format(secid=sid), EM_HDR, timeout=5).get("data") or {}
             if data.get("f57"):
                 return sid, data
         except Exception:
@@ -1228,8 +1261,7 @@ def _em_us_secid(code):
     for mkt in (105, 106, 107):
         secid = f"{mkt}.{raw}"
         try:
-            raw_b = _http(EM_US_DETAIL_URL.format(secid=secid), EM_HDR, timeout=5)
-            data = json.loads(raw_b.decode("utf-8", "replace")).get("data") or {}
+            data = _http_json(EM_US_DETAIL_URL.format(secid=secid), EM_HDR, timeout=5).get("data") or {}
             if data.get("f57"):
                 _EM_US_SECID_CACHE[raw] = secid
                 return secid, data
@@ -1327,8 +1359,7 @@ def _sec_cik_map():
             data = {}
         else:
             try:
-                raw = _http(SEC_TICKERS_URL, SEC_UA, timeout=20)
-                data = json.loads(raw.decode("utf-8", "replace"))
+                data = _http_json(SEC_TICKERS_URL, SEC_UA, timeout=20)
                 with open(_SEC_CIK_FILE, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
             except Exception:
@@ -1361,9 +1392,8 @@ def _sec_concept(cik, tax, tag):
     if not _intl_ok("sec") or not _overseas_ok("sec"):
         return {}
     try:
-        raw = _http(SEC_CONCEPT_URL.format(cik=cik, tax=tax, tag=tag),
-                    SEC_UA, timeout=6)
-        return json.loads(raw.decode("utf-8", "replace")).get("units") or {}
+        return _http_json(SEC_CONCEPT_URL.format(cik=cik, tax=tax, tag=tag),
+                          SEC_UA, timeout=6).get("units") or {}
     except Exception:
         return {}
 
@@ -1432,8 +1462,7 @@ def _fetch_em_ticks(secid, n=50):
     # 东财 pos 是分页位置: -50 附近为最近成交; 过大反而会落到早盘
     n = max(20, min(50, int(n)))
     try:
-        raw = _http(EM_DETAILS_URL.format(secid=secid, n=n), EM_HDR, timeout=6)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(EM_DETAILS_URL.format(secid=secid, n=n), EM_HDR, timeout=6)
     except Exception:
         _EM_TICK_OFF_UNTIL = time.time() + _EM_OFF_TTL
         raise
@@ -1585,8 +1614,7 @@ def _fetch_yahoo_daily(symbol, n=12):
     if not sym:
         return []
     try:
-        raw = _http(YAHOO_DAILY_URL.format(sym=sym), UA, timeout=8)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(YAHOO_DAILY_URL.format(sym=sym), UA, timeout=8)
         res = (data.get("chart") or {}).get("result") or []
         if not res:
             return []
@@ -1626,8 +1654,7 @@ def _fetch_yahoo_minutes(code, n=60):
     if not sym:
         return []
     try:
-        raw = _http(YAHOO_CHART_URL.format(sym=sym), UA, timeout=8)
-        data = json.loads(raw.decode("utf-8", "replace"))
+        data = _http_json(YAHOO_CHART_URL.format(sym=sym), UA, timeout=8)
         res = (data.get("chart") or {}).get("result") or []
         if not res:
             return []
@@ -1663,8 +1690,8 @@ def _fetch_yahoo_minutes(code, n=60):
 def sina_fetch_page(page=1, num=100):
     """新浪 A股全市场列表, 按涨跌幅降序, 返回 list[dict]。"""
     url = SINA_LIST_URL.format(page=page, num=num)
-    raw = _http(url, SINA_HDR, timeout=12).decode("utf-8", "replace")
-    return json.loads(raw)
+    data = _http_json(url, SINA_HDR, timeout=12)
+    return data if isinstance(data, list) else []
 
 
 def sina_fetch_candidates(min_gain):
@@ -1743,6 +1770,28 @@ def fetch_screen_universe(market="a", f_min=0.0, limit=800):
             })
         return out
     raw = sina_fetch_candidates(f_min)
+    if not raw and factor_engine is not None and hasattr(factor_engine, "_fetch_em_universe"):
+        # 新浪全市场列表不可用时用东财 clist 兜底
+        try:
+            for r in factor_engine._fetch_em_universe(max(limit, 300), exclude_st=False,
+                                                      node="hs_a", market="a"):
+                pct = to_float(r.get("pct"))
+                if pct is not None and pct < f_min:
+                    continue
+                out.append({
+                    "symbol": r.get("symbol"), "code": r.get("code"),
+                    "name": r.get("name") or r.get("code"),
+                    "price": to_float(r.get("price")), "pct": pct,
+                    "amount": to_float(r.get("amount"), 0),
+                    "volume": to_float(r.get("volume"), 0),
+                    "turnover": to_float(r.get("turnover")),
+                    "high": to_float(r.get("high")), "low": to_float(r.get("low")),
+                    "open": to_float(r.get("open")),
+                    "market_cap": r.get("mktcap"), "industry": "",
+                    "market": "a",
+                })
+        except Exception:
+            pass
     for r in raw:
         out.append({
             "symbol": r.get("symbol"), "code": r.get("code"),
@@ -1810,8 +1859,7 @@ def _kline_today_ref(mkt):
 def _fetch_sina_daily_kline(symbol, n=12):
     """腾讯限流时的日K回退(不复权, 成交量统一成手)。"""
     try:
-        raw = _http(SINA_KLINE_URL.format(sym=symbol, n=n), SINA_HDR, timeout=8)
-        arr = json.loads(raw.decode("utf-8", "replace"))
+        arr = _http_json(SINA_KLINE_URL.format(sym=symbol, n=n), SINA_HDR, timeout=8)
         if not isinstance(arr, list):
             return []
         out = []
@@ -1846,8 +1894,7 @@ def fetch_daily_kline(symbol, n=12):
     if time.time() >= _KLINE_TENCENT_OFF_UNTIL:
         try:
             qsym = _us_tencent_code(symbol)
-            raw = _http(KLINE_URL.format(sym=qsym, n=n), KLINE_HDR, timeout=3).decode("utf-8", "replace")
-            node = (json.loads(raw).get("data") or {}).get(qsym) or {}
+            node = (_http_json(KLINE_URL.format(sym=qsym, n=n), KLINE_HDR, timeout=3).get("data") or {}).get(qsym) or {}
             arr = node.get("qfqday") or node.get("day") or []
             out = []
             for b in arr:
@@ -1873,6 +1920,25 @@ def fetch_daily_kline(symbol, n=12):
             bars = fetch_nasdaq_daily(tick, n)
             if bars:
                 return bars
+        try:
+            if hasattr(factor_engine, "_fetch_em_us_bars"):
+                tick = _us_ticker(symbol) or symbol[2:]
+                rows = factor_engine._fetch_em_us_bars(tick, n)
+                if rows:
+                    return [{"date": r[0], "open": r[1], "close": r[2], "high": r[3],
+                             "low": r[4], "volume": r[5]} for r in rows]
+        except Exception:
+            pass
+    elif symbol[:2] in ("sh", "sz", "bj", "hk"):
+        try:
+            secid = factor_engine.flow_secid(symbol)
+            if secid and hasattr(factor_engine, "_fetch_em_kline_secid"):
+                rows = factor_engine._fetch_em_kline_secid(secid, n)
+                if rows:
+                    return [{"date": r[0], "open": r[1], "close": r[2], "high": r[3],
+                             "low": r[4], "volume": r[5]} for r in rows]
+        except Exception:
+            pass
     return []
 
 
@@ -2011,7 +2077,7 @@ def fetch_industry(symbol):
         url = ("https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax"
                f"?code={symbol.upper()}")
         hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://emweb.securities.eastmoney.com/"}
-        data = json.loads(_http(url, hdr, timeout=6).decode("utf-8", "replace"))
+        data = _http_json(url, hdr, timeout=6)
         jbzl = data.get("jbzl") or []
         if jbzl:
             em = jbzl[0].get("EM2016") or ""
@@ -2074,8 +2140,8 @@ def fetch_concepts(symbol):
         return []
     try:
         secid = ("1." if mkt == "sh" else "0.") + disp
-        raw = _http(EM_SLIST_URL.format(secid=secid), EM_HDR, timeout=6)
-        data = json.loads(raw.decode("utf-8", "replace")).get("data") or {}
+        data = _http_json(EM_SLIST_URL.format(secid=secid), EM_HDR, timeout=6)
+        data = data.get("data") or {}
         diff = data.get("diff") or {}
         rows = list(diff.values()) if isinstance(diff, dict) else diff
         items = []
@@ -2910,8 +2976,8 @@ def fetch_announcements(code, size=60):
         return hit[1]
     out = []
     try:
-        data = json.loads(_http(ANNOUNCE_URL.format(size=size, code=code),
-                                ANNOUNCE_HDR, timeout=8).decode("utf-8", "replace"))
+        data = _http_json(ANNOUNCE_URL.format(size=size, code=code),
+                          ANNOUNCE_HDR, timeout=8)
         for it in (data.get("data") or {}).get("list") or []:
             title = it.get("title") or ""
             out.append({
@@ -2975,8 +3041,8 @@ def fetch_stock_news(mkt, disp, qt_code="", size=40):
     items = []
     stats = {"n_pos": 0, "n_neg": 0}
     try:
-        data = json.loads(_http(NEWS_LIST_URL.format(code=key, size=size),
-                                NEWS_LIST_HDR, timeout=8).decode("utf-8", "replace"))
+        data = _http_json(NEWS_LIST_URL.format(code=key, size=size),
+                          NEWS_LIST_HDR, timeout=8)
         for it in (data.get("data") or {}).get("list") or []:
             t = str(it.get("Art_ShowTime") or "")[:19]
             ts = _parse_dt(t)
@@ -3007,8 +3073,8 @@ ZB_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://finance.sina.com.c
 def fetch_flash_news(n=50):
     """新浪 7x24 财经快讯(最新 n 条, 新->旧): list[dict(time,text,impact,url)]。失败返回 []。"""
     try:
-        raw = _http(ZB_URL.format(n=n), ZB_HDR, timeout=8).decode("utf-8", "replace")
-        feed = ((json.loads(raw).get("result") or {}).get("data") or {}).get("feed") or {}
+        data = _http_json(ZB_URL.format(n=n), ZB_HDR, timeout=8)
+        feed = ((data.get("result") or {}).get("data") or {}).get("feed") or {}
         out = []
         for it in feed.get("list") or []:
             text = (it.get("rich_text") or "").strip()
@@ -3189,7 +3255,11 @@ def export_rows_csv(parent, title, default_name, headers, rows):
 
 
 class FlowFrame(ttk.Frame):
-    """按可用宽度自动换行的控件容器。"""
+    """按可用宽度自动换行的控件容器。
+
+    用 place 按行定位(行与行之间列宽互不影响), 避免 grid 共用列宽把后面的
+    控件 (例如「运行」) 挤出窗口右边界。容器高度随行数自动调整。
+    """
 
     def __init__(self, master=None, padding=0, **kw):
         super().__init__(master, padding=padding, **kw)
@@ -3221,31 +3291,55 @@ class FlowFrame(ttk.Frame):
         if width <= 1:
             return
         self._last_width = width
-        row = col = 0
-        x = 0
-        def span(pad):
+        # 扣掉容器自身左右 padding, 避免第一行最后一项贴出边界
+        try:
+            pad = self.cget("padding")
             if isinstance(pad, (tuple, list)):
-                return sum(v for v in pad if isinstance(v, (int, float)))
-            return pad * 2
-
+                px = int(float(pad[0])) + int(float(pad[1] if len(pad) > 1 else pad[0]))
+            else:
+                px = int(float(pad)) * 2
+        except Exception:
+            px = 0
+        avail = max(200, width - px)
+        x = y = row_h = 0
         for w, pad in self._items:
             if not w.winfo_exists():
                 continue
-            rw = max(w.winfo_reqwidth(), w.winfo_width())
-            if col and x + rw + span(pad) > width:
-                row += 1
-                col = 0
+            rw = max(1, w.winfo_reqwidth())
+            rh = max(1, w.winfo_reqheight())
+            if isinstance(pad, (tuple, list)):
+                pl = pad[0] if len(pad) > 0 else 0
+                pr = pad[1] if len(pad) > 1 else pl
+            else:
+                pl = pr = pad
+            span = rw + pl + pr
+            if x > 0 and x + span > avail:
+                y += row_h + 2
                 x = 0
-            w.grid(row=row, column=col, sticky="w", padx=pad, pady=1)
-            x += rw + span(pad)
-            col += 1
+                row_h = 0
+            w.place(x=x + pl, y=y + 1)
+            x += span
+            row_h = max(row_h, rh)
+        total_h = y + row_h + 2
+        if int(self.cget("height") or 0) != total_h:
+            self.configure(height=total_h)
 
 
 class StockMonitorApp:
     def __init__(self, root):
         self.root = root
         root.title("A股·ETF·港股·美股·加密 行情监控 + 选股/评估 (延时行情)")
-        root.geometry("1420x760")
+        # 窗口尺寸自适应屏幕可用区域(含高 DPI 缩放), 避免超出屏幕导致按钮看不到
+        try:
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            w = min(1420, max(900, sw - 80))
+            h = min(760, max(560, sh - 120))
+            x = max(0, (sw - w) // 2)
+            y = max(0, (sh - h) // 2 - 20)
+            root.geometry(f"{w}x{h}+{x}+{y}")
+            root.minsize(min(900, sw), min(560, sh - 80))
+        except Exception:
+            root.geometry("1420x760")
 
         self._stop = False
         self._queue = queue.Queue()
@@ -3538,39 +3632,39 @@ class StockMonitorApp:
     # ================ 自选盯盘 ================
     def _build_watch_tab(self):
         # 顶部指数条
-        idx_frame = ttk.Frame(self.tab_watch, padding=(8, 6))
+        idx_frame = FlowFrame(self.tab_watch, padding=(8, 6))
         idx_frame.pack(fill="x")
         self.index_vars = {}
         self.index_labels = {}
         for name, tcode in INDEXES:
             box = ttk.Frame(idx_frame)
-            box.pack(side="left", padx=10)
             ttk.Label(box, text=name, font=("Microsoft YaHei", 9)).pack(anchor="w")
             v = tk.StringVar(value="--")
             self.index_vars[name] = v
             lbl = ttk.Label(box, textvariable=v, font=("Consolas", 14, "bold"))
             lbl.pack(anchor="w")
             self.index_labels[name] = lbl
+            idx_frame.add(box, padx=10)
 
         # 控制栏
-        ctrl = ttk.Frame(self.tab_watch, padding=(8, 4))
+        ctrl = FlowFrame(self.tab_watch, padding=(8, 4))
         ctrl.pack(fill="x")
-        ttk.Label(ctrl, text="自选股(美股/A股/港股):").pack(side="left")
+        ctrl.add(ttk.Label(ctrl, text="自选股(美股/A股/港股):"))
         self.add_var = tk.StringVar()
         entry = ttk.Entry(ctrl, textvariable=self.add_var, width=30)
-        entry.pack(side="left", padx=4)
+        ctrl.add(entry, padx=4)
         entry.bind("<Return>", lambda e: self._add_symbols())
-        ttk.Button(ctrl, text="添加", command=self._add_symbols,
-                   style="Accent.TButton").pack(side="left", padx=2)
-        ttk.Button(ctrl, text="删除选中", command=self._remove_selected).pack(side="left", padx=2)
-        ttk.Button(ctrl, text="立即刷新", command=self._refresh_now).pack(side="left", padx=2)
-        ttk.Label(ctrl, text="  刷新间隔(秒):").pack(side="left")
+        ctrl.add(ttk.Button(ctrl, text="添加", command=self._add_symbols,
+                            style="Accent.TButton"))
+        ctrl.add(ttk.Button(ctrl, text="删除选中", command=self._remove_selected))
+        ctrl.add(ttk.Button(ctrl, text="立即刷新", command=self._refresh_now))
+        ctrl.add(ttk.Label(ctrl, text="刷新间隔(秒):"), padx=(8, 2))
         self.interval_var = tk.StringVar(value=str(self.interval))
-        ttk.Spinbox(ctrl, from_=1, to=3600, textvariable=self.interval_var,
-                    width=6, command=self._apply_interval).pack(side="left")
+        ctrl.add(ttk.Spinbox(ctrl, from_=1, to=3600, textvariable=self.interval_var,
+                             width=6, command=self._apply_interval))
         self.color_var = tk.BooleanVar(value=self.cn_color)
-        ttk.Checkbutton(ctrl, text="红涨绿跌", variable=self.color_var,
-                        command=self._toggle_color).pack(side="left", padx=10)
+        ctrl.add(ttk.Checkbutton(ctrl, text="红涨绿跌", variable=self.color_var,
+                                 command=self._toggle_color), padx=(8, 2))
 
         # 表格
         cols = ("mkt", "code", "name", "concept", "price", "change", "pct", "pct_prev", "delta",
@@ -3590,9 +3684,13 @@ class StockMonitorApp:
             self.tree.column(c, anchor="w")
         self.tree.column("time", anchor="center")
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
         self.tree.tag_configure("up", foreground=COLOR_UP_DEFAULT)
         self.tree.tag_configure("down", foreground=COLOR_DOWN_DEFAULT)
         self.tree.tag_configure("flat", foreground=COLOR_FLAT)
@@ -4069,9 +4167,13 @@ class StockMonitorApp:
         self.stree.column("industry", anchor="w")
         self.stree.column("concept", anchor="w")
         svsb = ttk.Scrollbar(tf, orient="vertical", command=self.stree.yview)
-        self.stree.configure(yscrollcommand=svsb.set)
-        self.stree.pack(side="left", fill="both", expand=True)
-        svsb.pack(side="right", fill="y")
+        shsb = ttk.Scrollbar(tf, orient="horizontal", command=self.stree.xview)
+        self.stree.configure(yscrollcommand=svsb.set, xscrollcommand=shsb.set)
+        self.stree.grid(row=0, column=0, sticky="nsew")
+        svsb.grid(row=0, column=1, sticky="ns")
+        shsb.grid(row=1, column=0, sticky="ew")
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
         self.stree.tag_configure("up", foreground=COLOR_UP_DEFAULT)
         self.stree.tag_configure("down", foreground=COLOR_DOWN_DEFAULT)
         self.stree.tag_configure("flat", foreground=COLOR_FLAT)
@@ -5078,21 +5180,21 @@ class StockMonitorApp:
 
     # ================ 综合评估 ================
     def _build_eval_tab(self):
-        top = ttk.Frame(self.tab_eval, padding=(8, 6))
+        top = FlowFrame(self.tab_eval, padding=(8, 6))
         top.pack(fill="x")
-        ttk.Label(top, text="综合评估", font=("Microsoft YaHei", 11, "bold")).pack(side="left")
-        ttk.Label(top, text="  代码").pack(side="left")
+        add = top.add
+        add(ttk.Label(top, text="综合评估", font=("Microsoft YaHei", 11, "bold")))
+        add(ttk.Label(top, text="代码"))
         self.eval_code_var = tk.StringVar(value=self._eval_last_code or "600519")
         ent = ttk.Entry(top, textvariable=self.eval_code_var, width=14)
-        ent.pack(side="left", padx=2)
+        add(ent, padx=2)
         ent.bind("<Return>", lambda e: self._run_eval_tab())
-        self.eval_btn = ttk.Button(top, text="评估", command=self._run_eval_tab,
-                                   style="Accent.TButton")
-        self.eval_btn.pack(side="left", padx=6)
-        ttk.Button(top, text="复制报告", command=self._copy_eval_report).pack(side="left", padx=2)
+        self.eval_btn = add(ttk.Button(top, text="评估", command=self._run_eval_tab,
+                                       style="Accent.TButton"), padx=6)
+        add(ttk.Button(top, text="复制报告", command=self._copy_eval_report))
         for code in ("AAPL", "600519", "510300", "BTC"):
-            ttk.Button(top, text=code, width=7,
-                       command=lambda c=code: self._eval_example(c)).pack(side="left", padx=1)
+            add(ttk.Button(top, text=code, width=7,
+                           command=lambda c=code: self._eval_example(c)), padx=1)
         self.eval_status_var = tk.StringVar(
             value="支持 美股 / A股 / 港股 / ETF / 加密货币；输入代码后回车或点评估")
         ttk.Label(self.tab_eval, textvariable=self.eval_status_var,
