@@ -1,7 +1,7 @@
 # 美股 · A股 · 港股 · 加密 桌面看盘 + 选股/评估
 
 一个**零依赖**的桌面行情监控、因子选股与综合评估工具。用 Python 标准库（Tkinter）编写，
-免费、免密钥，支持 A股/ETF/港股/美股/加密货币，数据来自新浪/腾讯/东方财富/Binance/OKX/Yahoo 的公开接口。
+免费、免密钥，支持 A股/ETF/港股/美股/加密货币，数据来自新浪/腾讯/东方财富/Binance/OKX/Coinbase/CoinGecko/Yahoo 的公开接口，不可用时自动切换备用源。
 
 > 仅供学习与监控参考，**不构成任何投资建议**。
 
@@ -298,14 +298,14 @@ python stock_monitor.py
 
 | 项目 | 来源 | 说明 |
 |---|---|---|
-| 个股池 | 新浪 A股列表 `node=hs_a` | 今日成交额前 N，默认排除 ST |
-| ETF 池 | 新浪 ETF 列表 `node=etf_hq_fund` | 剔除货币/短融/债类等现金型 ETF |
+| 个股池 | 新浪 A股列表 `node=hs_a`（失败切东财 clist） | 今日成交额前 N，默认排除 ST |
+| ETF 池 | 新浪 ETF 列表 `node=etf_hq_fund`（失败切东财 clist） | 剔除货币/短融/债类等现金型 ETF |
 | 美股池 | Yahoo screener `most_actives`（主）→ 东方财富美股列表（回退）→ Nasdaq | 按成交额排序取前 N；含价格/涨跌幅/量比/换手/市值/PE/PB/行业 |
-| 加密池 | Binance `ticker/24hr` | USDT 现货按 24h 成交额排序，过滤稳定币/杠杆代币 |
-| 日K | 腾讯 → 新浪 → Yahoo（港美股） | 腾讯前复权；新浪不回权 |
+| 加密池 | Binance `ticker/24hr` → OKX tickers → CoinGecko 市值榜 | USDT 现货按 24h 成交额排序，过滤稳定币/杠杆代币；CoinGecko 兜底自动剔除稳定币/封装币 |
+| 日K | 腾讯 → 新浪 → 东财 kline（港美股另含 Yahoo/Nasdaq） | 腾讯前复权；新浪不回权 |
 | 美股日K | Yahoo chart（主）→ 东财 kline（回退）→ Nasdaq historical | Yahoo 日线约 2 年；东财前复权可直连 |
-| 加密日K | Binance `klines` → OKX `candles` | UTC 日线，去掉当日未收盘 bar |
-| 指数 | A股/ETF 用沪深300；加密用 BTCUSDT | 用于 Beta、指数相关、残差动量 |
+| 加密日K | Binance `klines` → OKX `candles` → Coinbase `candles` | UTC 日线，去掉当日未收盘 bar；Coinbase 为 USD 计价，资金流用收盘价在当日振幅中的位置近似 |
+| 指数 | A股/ETF 用沪深300；加密用 BTCUSDT | 用于 Beta、指数相关、残差动量；美股指数东财失败用 SPY/QQQ 日K 近似 |
 
 数据缓存以 `fina_cache.db`（SQLite，WAL）为主：日K、昨日指标、资金流、龙虎榜、估值
 按 symbol/日期行级增量读写，不再每次全量重写几 MB 的 JSON；旧 JSON 缓存会在首次运行时自动导入。
@@ -494,7 +494,7 @@ python factor_engine.py --limit 100 --lookback 160
 在自选盯盘/选股器/因子结果上**右键 → 查看分笔成交**：
 
 - **A股**：腾讯逐笔成交接口，自动定位到当日最后一页，5 秒刷新一次
-- **港股/美股**：东方财富逐笔接口；若被限流，回退 Yahoo 1 分钟分时
+- **港股/美股**：东方财富逐笔接口；若被限流，回退腾讯分时（1 分钟线，成交量/额由累计值差分）/ Yahoo 1 分钟分时
 - 展示时间、价格、成交量、买卖方向；量为数据源原始单位（A股通常为手）
 - 仅作行情参考，不构成投资建议
 
@@ -505,10 +505,11 @@ python factor_engine.py --limit 100 --lookback 160
 
 在自选盯盘表或选股器结果上**右键 → 查看公告消息**，弹出该股的基本面公告窗口：
 
-- 数据源：东方财富 A股公告（`np-anotice-stock.eastmoney.com`），每只股票取最近约 60 条
+- 数据源：东方财富 A股公告（`np-anotice-stock.eastmoney.com`，主），每只股票取最近约 60 条；
+  东财不可用时自动回退新浪个股公告页（`vip.stock.finance.sina.com.cn`，GBK 列表页）
 - 每条公告按**标题关键词**标注影响：`利好`（红）/ `利空`（绿）/ `中性`（灰）
 - 点击表头（日期/影响/标题）升/降序排序
-- 双击某条公告打开东财公告详情页
+- 双击某条公告打开公告详情页（东财或新浪）
 - 公告为静态数据，缓存 5 分钟
 
 **利好/利空判定**是启发式的关键词匹配（如「回购/增持/中标/分红」→ 利好；
@@ -540,7 +541,8 @@ pip install pywencai        # 会带装 pandas/requests 等
 ### 行业
 
 `行业` 列来自东方财富 F10 的**申万二级行业**（如 白酒、半导体、通信设备），
-静态属性，抓取一次后写入磁盘缓存永久复用。
+静态属性，抓取一次后写入磁盘缓存永久复用。F10 不可用时依次回退东财行情快照 `f127`（行业字段）
+和因子模块的本地风格缓存 `style_cache.json`。
 
 ---
 
@@ -549,28 +551,28 @@ pip install pywencai        # 会带装 pandas/requests 等
 | 用途 | 数据源 | 说明 |
 |---|---|---|
 | 自选股 / 指数报价 | 新浪 `hq.sinajs.cn` 批量（主，A股/港股/ETF/指数/美股 `gb_`）+ 腾讯 `qt.gtimg.cn` 回退 | 一次请求批量取全部自选，约 0.2 秒，支撑 1 秒刷新；Yahoo 仍用于筛选/因子/日K/详情 |
-| 加密货币报价 | Binance `ticker/24hr`（主）+ OKX tickers 回退 | USDT 现货，7x24 实时 |
+| 加密货币报价 | Binance `ticker/24hr`（主）→ OKX tickers → Coinbase Exchange `stats` → CoinGecko 市值榜 | USDT 现货，7x24 实时；每个源有熔断，不可达 60 秒内直接跳过 |
 | 选股器 A股列表 | 新浪 `Market_Center.getHQNodeData`（node=hs_a） | 涨跌幅/换手率/成交额，按涨跌幅排序分页 |
 | 选股器 美股列表 | Yahoo 预置筛选（主）；东财美股列表回退 | 报价/涨跌幅/量比/换手/市值/行业；与因子选股共用同一接口 |
 | 选股器 ETF列表 | 新浪 `node=etf_hq_fund` | 成交额/换手率，过滤货币/债类 |
-| 量比/换手补齐 | 东方财富 `push2.eastmoney.com/api/qt/ulist.np/get` 批量（主）+ 腾讯单只回退 | A股/港股/美股批量快照，失败自动熔断 |
+| 量比/换手补齐 | 东方财富 `push2.eastmoney.com/api/qt/ulist.np/get` 批量 ↔ 腾讯单只（互为回退） | A股/港股/美股批量快照，失败自动熔断 |
 | 历史日K（昨日涨幅/连涨/昨日量能） | A股/港股: 腾讯 fqkline → 新浪 → 东财 kline；美股: Yahoo → 腾讯 → 新浪 → Nasdaq → 东财 kline | 腾讯前复权、新浪不回权；东财前复权；所有地址带备用域名 |
-| 分笔成交 | 腾讯逐笔（A股）/ 东财逐笔（港美股）/ Binance trades（加密）/ Yahoo 1分钟分时兜底 | 5 秒刷新，显示时间/价格/量/买卖方向 |
-| 综合评估基本面 | 腾讯长格式 + Nasdaq summary + SEC companyconcept | 美股补行业、目标价、营收/净利率/ROE/EPS；A股/ETF用腾讯字段 |
+| 分笔成交 | 腾讯逐笔（A股）/ 东财逐笔（港美股）→ 腾讯分时（A股/港股）→ Yahoo 1分钟分时（美股）/ Binance → OKX → Coinbase trades（加密） | 5 秒刷新，显示时间/价格/量/买卖方向 |
+| 综合评估基本面 | 腾讯长格式（失败回退东财 push2 行情快照）+ Nasdaq summary / SEC companyconcept（不可达回退东财美股详情） | 美股补行业、目标价、营收/净利率/ROE/EPS；A股/ETF用腾讯字段 |
 | 美股新闻 | Yahoo Finance search news + 东财个股资讯 | 合并去重，关键词标利好/利空 |
 | 美股日K | Yahoo chart（主）→ 东财 kline → Nasdaq historical | 用于技术面/昨日涨幅/评价；选股器与因子选股共用 |
-| 24h消息面（个股资讯） | 东方财富 `np-listapi.eastmoney.com` | 三市场个股资讯，过滤近24h，关键词标注利好/利空 |
-| 7x24快讯 | 新浪 `zhibo.sina.com.cn` | 全球财经直播流（zhibo_id=152） |
+| 24h消息面（个股资讯） | 东方财富 `np-listapi.eastmoney.com`（主）→ 腾讯个股资讯 `proxy.finance.qq.com`（备用） | 三市场个股资讯，过滤近24h，关键词标注利好/利空 |
+| 7x24快讯 | 新浪 `zhibo.sina.com.cn`（主）→ 东财快讯 `newsapi.eastmoney.com`（备用） | 全球财经直播流（zhibo_id=152） |
 | 问财选股（可选） | 同花顺 `www.iwencai.com`（经 pywencai） | 自然语言筛选；需 pywencai + Node.js + 登录cookie |
-| 行业 | 东方财富 F10 `emweb.securities.eastmoney.com` | 申万二级行业 |
-| 概念/板块 | 东方财富 `push2.eastmoney.com/api/qt/slist` | A股/ETF 所属板块 + 板块当日涨幅，磁盘缓存 1 天 |
-| 公告消息 | 东方财富 `np-anotice-stock.eastmoney.com` | A股公告，关键词标注利好/利空 |
+| 行业 | 东方财富 F10 `emweb.securities.eastmoney.com` → push2 行情快照 `f127` → 本地 `style_cache.json` | 申万二级行业 |
+| 概念/板块 | 东方财富 `push2.eastmoney.com/api/qt/slist` | A股/ETF 所属板块 + 板块当日涨幅，磁盘缓存 1 天；接口失败时返回磁盘旧缓存 |
+| 公告消息 | 东方财富 `np-anotice-stock.eastmoney.com`（主）→ 新浪公告页 `vip.stock.finance.sina.com.cn`（备用） | A股公告，关键词标注利好/利空；空结果只缓存 60 秒 |
 | 因子选股股票池 | 新浪 `Market_Center.getHQNodeData`（`sort=amount`，失败自动切东财 clist） | 今日成交额前 N 只 A股/ETF |
 | 因子选股日K | 腾讯 `web.ifzq.gtimg.cn` fqkline → 新浪 → 东财 kline（均带备用域名） | 腾讯前复权；新浪回退不复权，用于 82 个因子与 IC 计算；全部失败时用 SQLite 旧缓存 |
-| 主力资金流（自选/因子） | 东财 `push2his.eastmoney.com/.../fflow/daykline`（历史）<br>`push2.eastmoney.com/.../ulist.np`（实时批量） | A股/ETF/港股/美股统一口径：主力=大单+超大单净额；历史约 120 日；实时快照 5 秒复用，历史按 symbol 增量写入 SQLite |
-| 龙虎榜机构席位 | 东财 `datacenter-web.eastmoney.com` `RPT_ORGANIZATION_TRADE_DETAILS` | A股机构专用席位买卖，按日批量拉取、按日增量缓存；自选 30 分钟刷新，因子按 20 日窗口聚合 |
-| 每日估值（A股） | 东财 `datacenter-web.eastmoney.com` `RPT_VALUEANALYSIS_DET` | PE_TTM/PB_MRQ/PS_TTM/流通市值，每只 500 条日频，按 symbol 写入 SQLite |
-| 加密资金流 | Binance 日K `takerBuyBaseVolume / volume` | 主动买入占比作为资金流代理，无需额外请求 |
+| 主力资金流（自选/因子） | 东财 `push2his.eastmoney.com/.../fflow/daykline`（历史）<br>`push2.eastmoney.com/.../ulist.np`（实时批量）<br>A股备用: 新浪 `MoneyFlow.ssl_qsfx_zjlrqs`（历史）/ `MoneyFlow.ssi_ssfx_flzjtj`（实时） | A股/ETF/港股/美股统一口径：主力=大单+超大单净额；历史约 120 日；实时快照 5 秒复用，历史按 symbol 增量写入 SQLite；东财不可用时 A股走新浪，再不行用 SQLite 里最近一条 |
+| 龙虎榜机构席位 | 东财 `datacenter-web.eastmoney.com` `RPT_ORGANIZATION_TRADE_DETAILS` | A股机构专用席位买卖，按日批量拉取、按日增量缓存；自选 30 分钟刷新，因子按 20 日窗口聚合；接口失败回退内存里上次结果 |
+| 每日估值（A股） | 东财 `datacenter-web.eastmoney.com` `RPT_VALUEANALYSIS_DET`<br>备用: 东财 push2 `stock/get`（PE/PB/市值快照）→ 腾讯行情快照 | PE_TTM/PB_MRQ/PS_TTM/流通市值，每只 500 条日频，按 symbol 写入 SQLite；快照回退时按当日价/当前价比率外推出历史 PE/PB 序列 |
+| 加密资金流 | Binance 日K `takerBuyBaseVolume / volume`；Coinbase 回退时用收盘价在当日振幅中的位置近似 | 主动买入占比作为资金流代理，无需额外请求 |
 
 - 免费、免密钥、大陆直连
 - **备用域名自动切换（新电脑/不同网络环境防「数据为空」）**：每个数据源都配置了同组备用域名/镜像，
@@ -586,12 +588,19 @@ pip install pywencai        # 会带装 pandas/requests 等
   - Binance 公有行情主用 `data-api.binance.vision`（无地区限制）↔ `api.binance.com` / `api1~4.binance.com`；
     OKX `www.okx.com` ↔ `aws.okx.com`
   - Yahoo `query1.finance.yahoo.com` ↔ `query2.finance.yahoo.com`（及 `FINA_YAHOO_BASE` 自定义地址）
-- **跨数据源兜底**：
-  - 自选报价：新浪 → 腾讯 → 东财（A股/ETF/港股/美股均补齐，不再出现整列空白）
+  - Coinbase Exchange `api.exchange.coinbase.com`、CoinGecko `api.coingecko.com`（加密第三/第四备用源）
+- **跨数据源兜底**（每个源连续失败后短暂熔断，避免反复等超时）：
+  - 自选报价：新浪 → 腾讯 → Yahoo（美股）→ 东财（A股/ETF/港股/美股均补齐，不再出现整列空白）
   - A股/ETF 股票池：新浪 → 东财 clist
-  - A股/港股日K：腾讯 → 新浪 → 东财 kline；美股日K：Yahoo → 腾讯 → 新浪 → Nasdaq → 东财
-  - 加密：Binance（`data-api.binance.vision` 主）→ OKX
+  - A股/港股日K：腾讯 → 新浪 → 东财 kline；美股日K：Yahoo → 东财 → 腾讯 → 新浪 → Nasdaq
+  - 量比/换手：东财 ulist 批量 ↔ 腾讯单只（任一失败走另一个）
+  - 加密：行情 Binance → OKX → Coinbase → CoinGecko；日K/逐笔 Binance → OKX → Coinbase（USD 计价）
+  - 资金流（A股）：东财 → 新浪资金流历史/实时 → SQLite 最近一条；美股/港股仅东财口径 → 旧缓存
+  - 估值（A股）：东财价值分析 → SQLite 旧数据 → 东财行情快照（PE/PB/市值）→ 腾讯行情快照
   - 资金流/龙虎榜/估值/K线：接口失败时回退到 SQLite 里已有的旧缓存，不把页面清空
+  - 行业：东财 F10 → 东财行情快照 `f127` → 本地 `style_cache.json`；概念板块失败时返回磁盘旧缓存
+  - 分笔成交：A股 腾讯逐笔 → 东财逐笔 → 腾讯分时；港股 东财逐笔 → 腾讯分时；美股 东财逐笔 → 腾讯分时 → Yahoo 分时
+  - 公告：东财 → 新浪公告页；24h 个股资讯：东财 → 腾讯资讯；7x24 快讯：新浪 → 东财快讯
 - **代理自动回退**：系统代理（如 Clash/V2Ray 的 `127.0.0.1:xxxx`）进程未运行时自动改直连，
   避免「代理已关闭但 Windows 仍保留代理设置」导致的所有请求 `ConnectionRefused`
 - **运行错误日志**：界面回调/线程/数据抓取异常写入 `stock_monitor.log`，便于排查
@@ -624,7 +633,8 @@ pip install pywencai        # 会带装 pandas/requests 等
 > 自动切东财，探测失败后 60 秒重试（网络/代理刚启动时不会长期无数据）。`FINA_US_SOURCE=em` 仅用于强制东财优先。
 > Yahoo/Nasdaq 连续失败后短暂熔断 60 秒，期间自动使用东财，不会反复等待超时。
 > 加密货币公有行情优先走 `data-api.binance.vision`（无地区限制），失败再切 `api.binance.com` / `api1~4`，
-> 最后回退 OKX；若 Binance/OKX 均不可达则该市场暂不可用。
+> 再回退 OKX → Coinbase Exchange → CoinGecko（无需代理的海外公开接口）；若全部不可达则该市场暂不可用。
+> Coinbase 为 USD 计价（与 USDT 有微小价差），CoinGecko 只有现货市值榜前 100，仅作兜底。
 >
 > **新电脑拉代码后数据为空？** 先确认网络能访问国内行情源（新浪/腾讯/东财）；程序会自动在主/备用域名间
 > 切换，并在实时接口全部失败时读取 `fina_cache.db` 中的历史缓存。加密行情不依赖代理，主地址已改为

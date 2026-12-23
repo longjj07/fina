@@ -20,6 +20,7 @@ A股 / 港股 / 美股 桌面看盘 + A股选股器 (零依赖: Python 标准库
 运行:  python stock_monitor.py
 """
 
+import calendar
 import csv
 import importlib.util
 import json
@@ -28,6 +29,7 @@ import logging.handlers
 import math
 import os
 import queue
+import re
 import shutil
 import socket
 import threading
@@ -92,6 +94,14 @@ BINANCE_TRADES_URL = "https://data-api.binance.vision/api/v3/trades?symbol={sym}
 OKX_TICKERS_URL = "https://www.okx.com/api/v5/market/tickers?instType=SPOT"
 OKX_CANDLES_URL = "https://www.okx.com/api/v5/market/candles?instId={inst}&bar=1D&limit={n}"
 OKX_TRADES_URL = "https://www.okx.com/api/v5/market/trades?instId={inst}&limit={n}"
+# 加密第三/第四备用源: Coinbase Exchange 公共行情(无地区限制) + CoinGecko 市值榜
+COINBASE_API = "https://api.exchange.coinbase.com"
+COINBASE_STATS_URL = COINBASE_API + "/products/{prod}/stats"
+COINBASE_CANDLES_URL = COINBASE_API + "/products/{prod}/candles?granularity=86400"
+COINBASE_TRADES_URL = COINBASE_API + "/products/{prod}/trades?limit={n}"
+COINGECKO_MARKETS_URL = ("https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd"
+                         "&order=market_cap_desc&per_page=100&page=1"
+                         "&price_change_percentage=24h")
 NASDAQ_SUMMARY_URL = "https://api.nasdaq.com/api/quote/{sym}/summary?assetclass=stocks"
 NASDAQ_HIST_URL = ("https://api.nasdaq.com/api/quote/{sym}/historical?assetclass=stocks"
                    "&fromdate={fromdate}&limit={n}")
@@ -131,6 +141,8 @@ EM_ULIST_URL = ("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2"
 EM_DETAILS_URL = ("https://push2.eastmoney.com/api/qt/stock/details/get?secid={secid}"
                   "&ut=" + EM_UT +
                   "&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-{n}")
+EM_QUOTE_GET_URL = ("https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2"
+                    "&secid={secid}&fields={fields}")
 EM_INDEX_SECIDS = {
     "sh000001": "1.000001",
     "sz399001": "0.399001",
@@ -431,6 +443,8 @@ _OVERSEAS_PROBES = {
     "sec": "https://data.sec.gov/api/xbrl/companyconcept/CIK0000320193/us-gaap/Revenues.json",
     "binance": "https://data-api.binance.vision/api/v3/ping",
     "okx": "https://www.okx.com/api/v5/public/time",
+    "coinbase": COINBASE_API + "/time",
+    "coingecko": "https://api.coingecko.com/api/v3/ping",
 }
 
 
@@ -874,6 +888,72 @@ def _utc_date(ms):
     return time.strftime("%Y-%m-%d", time.gmtime(float(ms) / 1000.0))
 
 
+def _coinbase_prod(pair):
+    """BTCUSDT -> BTC-USD; 稳定币/无法映射返回 None。"""
+    p = str(pair or "").upper()
+    for suf in ("USDT", "USDC", "USD"):
+        if p.endswith(suf) and len(p) > len(suf):
+            base = p[:-len(suf)]
+            if base in CRYPTO_STABLE or base in ("USDT", "USD"):
+                return None
+            return base + "-USD"
+    return None
+
+
+def _coinbase_stats_map(pairs):
+    """并发取 Coinbase 24h stats: {pair: stats dict}。"""
+    prods = {p: _coinbase_prod(p) for p in pairs}
+    todo = [(p, prod) for p, prod in prods.items() if prod]
+    out = {}
+    if not todo or not _overseas_ok("coinbase"):
+        return out
+
+    def one(item):
+        p, prod = item
+        try:
+            st = _http_json(COINBASE_STATS_URL.format(prod=prod), UA, timeout=8)
+            return p, st if isinstance(st, dict) else None
+        except Exception:
+            return p, None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(todo))) as ex:
+        for p, st in ex.map(one, todo):
+            if st:
+                out[p] = st
+    return out
+
+
+def _coingecko_rows():
+    """CoinGecko 市值榜前 100(USD), 失败返回 []; 5 分钟内复用。"""
+    if not _overseas_ok("coingecko"):
+        return []
+    hit = _COINGECKO_CACHE.get("rows")
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        arr = _http_json(COINGECKO_MARKETS_URL, UA, timeout=10)
+    except Exception:
+        arr = []
+    rows = arr if isinstance(arr, list) else []
+    if rows:
+        _COINGECKO_CACHE["rows"] = (time.time(), rows)
+    return rows
+
+
+_COINGECKO_CACHE = {}
+
+
+def _coingecko_quote_map():
+    out = {}
+    for row in _coingecko_rows():
+        if not isinstance(row, dict):
+            continue
+        sym = str(row.get("symbol") or "").upper()
+        if sym and sym not in out:
+            out[sym] = row
+    return out
+
+
 def _crypto_quote_from_binance(row, raw):
     price = _raw_float(row.get("lastPrice"))
     if price is None:
@@ -954,96 +1034,223 @@ def fetch_crypto_quotes(raw_symbols):
                 }
         except Exception:
             pass
+    # 第三备用: Coinbase Exchange 24h stats(USD)
+    missing = [p for p, raw in pairs.items() if raw not in out]
+    if missing:
+        stats = _coinbase_stats_map(missing)
+        for pair in missing:
+            st = stats.get(pair)
+            if not st:
+                continue
+            last = _raw_float(st.get("last"))
+            open24 = _raw_float(st.get("open"))
+            if last is None or last <= 0:
+                continue
+            change = (last - open24) if open24 not in (None, 0) else None
+            pct = (change / open24 * 100.0) if open24 else None
+            vol = _raw_float(st.get("volume"), 0) or 0
+            base = pair[:-4] if pair.endswith("USDT") else pair
+            out[pairs[pair]] = {
+                "name": base, "qt_code": pair,
+                "price": last, "change": change, "pct": pct,
+                "open": open24,
+                "high": _raw_float(st.get("high")),
+                "low": _raw_float(st.get("low")),
+                "prev_close": open24,
+                "volume": vol,
+                "amount": (vol * last) if vol and last else None,
+                "time": time.strftime("%H:%M:%S"),
+                "source": "coinbase",
+            }
+    # 第四备用: CoinGecko 市值榜(USD)
+    missing = [p for p, raw in pairs.items() if raw not in out]
+    if missing:
+        cg = _coingecko_quote_map()
+        for pair in missing:
+            base = pair[:-4] if pair.endswith("USDT") else pair
+            row = cg.get(base.upper())
+            if not row:
+                continue
+            last = _raw_float(row.get("current_price"))
+            if last is None or last <= 0:
+                continue
+            chg = _raw_float(row.get("price_change_24h"))
+            pct = _raw_float(row.get("price_change_percentage_24h"))
+            open24 = _raw_float(row.get("open"))
+            if open24 is None and chg is not None:
+                open24 = last - chg
+            if open24 is None and pct not in (None, -100.0):
+                open24 = last / (1.0 + pct / 100.0)
+            out[pairs[pair]] = {
+                "name": str(row.get("name") or base), "qt_code": pair,
+                "price": last, "change": chg, "pct": pct,
+                "open": open24,
+                "high": _raw_float(row.get("high_24h")),
+                "low": _raw_float(row.get("low_24h")),
+                "prev_close": open24,
+                "volume": None,
+                "amount": _raw_float(row.get("total_volume")),
+                "time": time.strftime("%H:%M:%S"),
+                "source": "coingecko",
+            }
     return out, "binance"
 
 
 def fetch_crypto_bars(pair, n=320):
-    """Binance 日K(UTC); 失败回退 OKX。去掉当日未收盘 bar。"""
+    """Binance 日K(UTC); 失败回退 OKX -> Coinbase。去掉当日未收盘 bar。"""
     today = time.strftime("%Y-%m-%d", time.gmtime())
-    try:
-        arr = _http_json(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=8)
-        bars = []
-        for k in arr if isinstance(arr, list) else []:
-            if not isinstance(k, (list, tuple)) or len(k) < 6:
-                continue
-            bars.append({
-                "date": _utc_date(k[0]),
-                "open": _raw_float(k[1]), "high": _raw_float(k[2]),
-                "low": _raw_float(k[3]), "close": _raw_float(k[4]),
-                "volume": _raw_float(k[5], 0),
-            })
-        bars = [b for b in bars if b["close"] is not None and b["date"] <= today]
-        if bars and bars[-1]["date"] == today:
-            bars = bars[:-1]          # 当日 UTC 日K未收盘
-        if bars:
-            return bars
-    except Exception:
-        pass
-    try:
-        inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
-        data = _http_json(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=8)
-        bars = []
-        for k in (data.get("data") or []):
-            if len(k) < 6:
-                continue
-            bars.append({
-                "date": _utc_date(k[0]),
-                "open": _raw_float(k[1]), "high": _raw_float(k[2]),
-                "low": _raw_float(k[3]), "close": _raw_float(k[4]),
-                "volume": _raw_float(k[5], 0),
-            })
-        bars.sort(key=lambda b: b["date"])
-        bars = [b for b in bars if b["close"] is not None and b["date"] <= today]
-        if bars and bars[-1]["date"] == today:
-            bars = bars[:-1]
-        return bars
-    except Exception:
-        return []
+    if _overseas_ok("binance"):
+        try:
+            arr = _http_json(BINANCE_KLINES_URL.format(sym=pair, n=n), UA, timeout=8)
+            bars = []
+            for k in arr if isinstance(arr, list) else []:
+                if not isinstance(k, (list, tuple)) or len(k) < 6:
+                    continue
+                bars.append({
+                    "date": _utc_date(k[0]),
+                    "open": _raw_float(k[1]), "high": _raw_float(k[2]),
+                    "low": _raw_float(k[3]), "close": _raw_float(k[4]),
+                    "volume": _raw_float(k[5], 0),
+                })
+            bars = [b for b in bars if b["close"] is not None and b["date"] <= today]
+            if bars and bars[-1]["date"] == today:
+                bars = bars[:-1]          # 当日 UTC 日K未收盘
+            if bars:
+                return bars
+        except Exception:
+            pass
+    if _overseas_ok("okx"):
+        try:
+            inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
+            data = _http_json(OKX_CANDLES_URL.format(inst=inst, n=n), UA, timeout=8)
+            bars = []
+            for k in (data.get("data") or []):
+                if len(k) < 6:
+                    continue
+                bars.append({
+                    "date": _utc_date(k[0]),
+                    "open": _raw_float(k[1]), "high": _raw_float(k[2]),
+                    "low": _raw_float(k[3]), "close": _raw_float(k[4]),
+                    "volume": _raw_float(k[5], 0),
+                })
+            bars.sort(key=lambda b: b["date"])
+            bars = [b for b in bars if b["close"] is not None and b["date"] <= today]
+            if bars and bars[-1]["date"] == today:
+                bars = bars[:-1]
+            if bars:
+                return bars
+        except Exception:
+            pass
+    # 第三备用: Coinbase Exchange 公共日K(USD 计价)
+    prod = _coinbase_prod(pair)
+    if prod and _overseas_ok("coinbase"):
+        try:
+            arr = _http_json(COINBASE_CANDLES_URL.format(prod=prod), UA, timeout=8)
+            bars = []
+            for k in arr if isinstance(arr, list) else []:
+                # Coinbase K线: [ts, low, high, open, close, volume]
+                if not isinstance(k, (list, tuple)) or len(k) < 6:
+                    continue
+                close = _raw_float(k[4])
+                op = _raw_float(k[3])
+                if close is None or op is None or close <= 0:
+                    continue
+                bars.append({"date": _utc_date(float(k[0]) * 1000.0),
+                             "open": op, "high": _raw_float(k[2]),
+                             "low": _raw_float(k[1]), "close": close,
+                             "volume": _raw_float(k[5], 0)})
+            bars.sort(key=lambda b: b["date"])
+            bars = [b for b in bars if b["date"] <= today]
+            if bars and bars[-1]["date"] == today:
+                bars = bars[:-1]
+            if bars:
+                return bars[-n:]
+        except Exception:
+            pass
+    return []
 
 
 def fetch_crypto_trades(pair, n=50):
-    try:
-        arr = _http_json(BINANCE_TRADES_URL.format(sym=pair, n=max(20, min(100, n))),
-                         UA, timeout=8)
-        rows = []
-        for i, t in enumerate(arr if isinstance(arr, list) else []):
-            price = _raw_float(t.get("price"))
-            if price is None:
-                continue
-            maker = bool(t.get("isBuyerMaker"))
-            rows.append({
-                "index": i,
-                "time": time.strftime("%H:%M:%S",
-                                      time.localtime(float(t.get("time") or 0) / 1000.0)),
-                "price": price,
-                "volume": _raw_float(t.get("qty"), 0),
-                "amount": _raw_float(t.get("quoteQty"), 0),
-                "direction": "卖" if maker else "买",
-            })
-        return rows
-    except Exception:
-        pass
-    try:
-        inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
-        data = _http_json(OKX_TRADES_URL.format(inst=inst, n=max(20, min(100, n))),
-                          UA, timeout=8)
-        rows = []
-        for i, t in enumerate(data.get("data") or []):
-            price = _raw_float(t.get("px"))
-            if price is None:
-                continue
-            rows.append({
-                "index": i,
-                "time": time.strftime("%H:%M:%S",
-                                      time.localtime(float(t.get("ts") or 0) / 1000.0)),
-                "price": price,
-                "volume": _raw_float(t.get("sz"), 0),
-                "amount": None,
-                "direction": "买" if str(t.get("side")) == "buy" else "卖",
-            })
-        return rows
-    except Exception:
-        return []
+    if _overseas_ok("binance"):
+        try:
+            arr = _http_json(BINANCE_TRADES_URL.format(sym=pair, n=max(20, min(100, n))),
+                             UA, timeout=8)
+            rows = []
+            for i, t in enumerate(arr if isinstance(arr, list) else []):
+                price = _raw_float(t.get("price"))
+                if price is None:
+                    continue
+                maker = bool(t.get("isBuyerMaker"))
+                rows.append({
+                    "index": i,
+                    "time": time.strftime("%H:%M:%S",
+                                          time.localtime(float(t.get("time") or 0) / 1000.0)),
+                    "price": price,
+                    "volume": _raw_float(t.get("qty"), 0),
+                    "amount": _raw_float(t.get("quoteQty"), 0),
+                    "direction": "卖" if maker else "买",
+                })
+            if rows:
+                return rows
+        except Exception:
+            pass
+    if _overseas_ok("okx"):
+        try:
+            inst = pair[:-4] + "-USDT" if pair.endswith("USDT") else pair
+            data = _http_json(OKX_TRADES_URL.format(inst=inst, n=max(20, min(100, n))),
+                              UA, timeout=8)
+            rows = []
+            for i, t in enumerate(data.get("data") or []):
+                price = _raw_float(t.get("px"))
+                if price is None:
+                    continue
+                rows.append({
+                    "index": i,
+                    "time": time.strftime("%H:%M:%S",
+                                          time.localtime(float(t.get("ts") or 0) / 1000.0)),
+                    "price": price,
+                    "volume": _raw_float(t.get("sz"), 0),
+                    "amount": None,
+                    "direction": "买" if str(t.get("side")) == "buy" else "卖",
+                })
+            if rows:
+                return rows
+        except Exception:
+            pass
+    # 第三备用: Coinbase Exchange 逐笔(USD)
+    prod = _coinbase_prod(pair)
+    if prod and _overseas_ok("coinbase"):
+        try:
+            arr = _http_json(COINBASE_TRADES_URL.format(prod=prod,
+                                n=max(20, min(100, n))), UA, timeout=8)
+            rows = []
+            # Coinbase 返回新->旧; 反转成旧->新与 Binance/OKX 一致
+            for i, t in enumerate(reversed(arr if isinstance(arr, list) else [])):
+                price = _raw_float(t.get("price"))
+                if price is None:
+                    continue
+                tstr = str(t.get("time") or "")
+                try:
+                    epoch = calendar.timegm(time.strptime(tstr[:19], "%Y-%m-%dT%H:%M:%S"))
+                    hms = time.strftime("%H:%M:%S", time.localtime(epoch))
+                except Exception:
+                    hms = tstr[11:19]
+                side = str(t.get("side") or "").lower()
+                # Coinbase side 为挂单方方向: 挂单买=主动卖, 挂单卖=主动买
+                direction = "卖" if side == "buy" else ("买" if side == "sell" else "中性")
+                rows.append({
+                    "index": i,
+                    "time": hms,
+                    "price": price,
+                    "volume": _raw_float(t.get("size"), 0),
+                    "amount": None,
+                    "direction": direction,
+                })
+            if rows:
+                return rows
+        except Exception:
+            pass
+    return []
 
 
 def _us_ticker(raw):
@@ -1551,6 +1758,56 @@ def _fetch_tencent_ticks(tcode):
     return ordered[-140:]
 
 
+TENCENT_MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}"
+
+
+def _fetch_tencent_minutes(code, n=60):
+    """腾讯分时(1分钟线)兜底: 东财/腾讯逐笔都不可用时使用(支持 A股/港股/美股)。
+    返回 [{index,time,price,volume,amount,direction}]; 成交量/额由累计值差分得到。"""
+    c = classify_symbol(code)
+    if not c or c[2] == "cr":
+        return []
+    tcode, disp, mkt = c
+    if mkt == "us":
+        tcode = "us" + (_us_ticker(code) or disp)
+    try:
+        data = _http_json(TENCENT_MINUTE_URL.format(code=tcode), KLINE_HDR, timeout=6)
+        node = ((data.get("data") or {}).get(tcode) or {})
+        arr = ((node.get("data") or {}).get("data")) or []
+    except Exception:
+        return []
+    if not isinstance(arr, list) or len(arr) < 2:
+        return []
+    rows = []
+    prev_cum = prev_price = prev_amt = None
+    for i, line in enumerate(arr):
+        p = str(line).split()
+        if len(p) < 3:
+            continue
+        hhmm = p[0]
+        price = _raw_float(p[1])
+        cum = _raw_float(p[2])
+        if price is None or cum is None or not hhmm.isdigit() or len(hhmm) < 4:
+            continue
+        vol = cum if prev_cum is None else max(0.0, cum - prev_cum)
+        cum_amt = _raw_float(p[3]) if len(p) > 3 else None
+        if cum_amt is not None:
+            amt = cum_amt if prev_amt is None else max(0.0, cum_amt - prev_amt)
+        else:
+            amt = None
+        direction = ("买" if prev_price is not None and price > prev_price
+                     else ("卖" if prev_price is not None and price < prev_price
+                           else "中性"))
+        rows.append({"index": i, "time": hhmm[:2] + ":" + hhmm[2:4],
+                     "price": price, "volume": round(vol, 2),
+                     "amount": round(amt, 2) if amt is not None else None,
+                     "direction": direction})
+        prev_cum, prev_price = cum, price
+        if cum_amt is not None:
+            prev_amt = cum_amt
+    return rows[-int(n):]
+
+
 def fetch_ticks(code, n=50):
     c = classify_symbol(code)
     if c and c[2] == "cr":
@@ -1570,6 +1827,9 @@ def fetch_ticks(code, n=50):
         except Exception:
             continue
     if c:
+        rows = _fetch_tencent_minutes(code, max(20, n))
+        if rows:
+            return rows, "腾讯分时"
         rows = _fetch_yahoo_minutes(code, max(20, n))
         if rows:
             return rows, "Yahoo分时"
@@ -1811,7 +2071,8 @@ _A_METRICS_TTL = 60.0
 
 
 def fetch_a_metrics(symbol):
-    """腾讯 A股单只: 返回 (量比, 换手率)。带 60s TTL 缓存。symbol 形如 sh600519。"""
+    """A股单只: 返回 (量比, 换手率)。带 60s TTL 缓存。symbol 形如 sh600519。
+    腾讯行情(主) -> 东财 ulist(备用)。"""
     now = time.time()
     hit = _A_METRICS_CACHE.get(symbol)
     if hit and now - hit[0] < _A_METRICS_TTL:
@@ -1821,10 +2082,29 @@ def fetch_a_metrics(symbol):
         p = raw.split('"')[1].split("~")
         lb = to_float(p[49]) if len(p) > 49 else None
         hs = to_float(p[38]) if len(p) > 38 else None
-        _A_METRICS_CACHE[symbol] = (now, lb, hs)
-        return lb, hs
+        if lb is not None or hs is not None:
+            _A_METRICS_CACHE[symbol] = (now, lb, hs)
+            return lb, hs
     except Exception:
+        pass
+    # 腾讯不可用: 东财 ulist 的 f10(量比) / f8(换手率)
+    # 东财批量行情刚熔断时跳过, 避免批量补齐时每个线程都去等超时
+    if time.time() < _EM_QUOTE_OFF_UNTIL:
         return None, None
+    try:
+        cands = em_quote_candidates(symbol)
+        if cands:
+            data = _http_json(EM_ULIST_URL.format(secids=",".join(cands)),
+                              EM_HDR, timeout=6)
+            for row in (data.get("data") or {}).get("diff") or []:
+                lb = to_float(row.get("f10"))
+                hs = to_float(row.get("f8"))
+                if lb is not None or hs is not None:
+                    _A_METRICS_CACHE[symbol] = (now, lb, hs)
+                    return lb, hs
+    except Exception:
+        pass
+    return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -2069,7 +2349,8 @@ def _save_industry_cache():
 
 
 def fetch_industry(symbol):
-    """行业(申万二级): 先查内存缓存, 未命中走东财 F10 接口并缓存。symbol 形如 sh600519。"""
+    """行业(申万二级): 先查内存缓存, 未命中走东财 F10 接口并缓存。symbol 形如 sh600519。
+    备用: 东财 push2 行情快照 f127(行业) -> 因子模块本地风格缓存。"""
     if symbol in _INDUSTRY_CACHE:
         return _INDUSTRY_CACHE[symbol]
     result = "—"
@@ -2085,6 +2366,28 @@ def fetch_industry(symbol):
             result = parts[1] if len(parts) >= 2 else (parts[0] if parts else "—")
     except Exception:
         pass
+    if result == "—" and time.time() >= _EM_QUOTE_OFF_UNTIL:
+        # 备用1: 东财 push2 行情快照的行业字段 f127(东财批量行情熔断中则跳过)
+        try:
+            cands = em_quote_candidates(symbol)
+            if cands:
+                data = _http_json(EM_QUOTE_GET_URL.format(secid=cands[0], fields="f57,f58,f127"),
+                                  EM_HDR, timeout=6)
+                ind = str((data.get("data") or {}).get("f127") or "").strip()
+                if ind and ind not in ("-", "--"):
+                    result = ind
+        except Exception:
+            pass
+    if result == "—" and factor_engine is not None and hasattr(factor_engine, "_load_style_cache"):
+        # 备用2: 因子模块落盘的风格缓存(行业/市值, 7 天内有效)
+        try:
+            sm = factor_engine._load_style_cache() or {}
+            ent = sm.get(symbol) or sm.get(symbol.lower())
+            ind = ent.get("industry") if isinstance(ent, dict) else None
+            if ind:
+                result = str(ind)
+        except Exception:
+            pass
     if result != "—":
         _INDUSTRY_CACHE[symbol] = result
     return result
@@ -2104,14 +2407,14 @@ _CONCEPT_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def _load_concept_cache():
+    """加载本地概念缓存(过期的也保留, 接口不可用时作为兜底数据返回)。"""
     try:
         with open(_CONCEPT_CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        now = time.time()
         for k, v in data.items():
             if k.startswith("_"):
                 continue
-            if isinstance(v, dict) and now - float(v.get("ts") or 0) < 7 * 86400:
+            if isinstance(v, dict) and v.get("items"):
                 _CONCEPT_CACHE[k] = v
     except Exception:
         pass
@@ -2135,9 +2438,10 @@ def fetch_concepts(symbol):
     hit = _CONCEPT_CACHE.get(tcode)
     if hit and now - float(hit.get("ts") or 0) < _CONCEPT_TTL:
         return hit.get("items") or []
+    stale = (hit.get("items") or []) if hit else []
     fail = _CONCEPT_FAIL.get(tcode)
     if fail and now - fail < 600:
-        return []
+        return stale
     try:
         secid = ("1." if mkt == "sh" else "0.") + disp
         data = _http_json(EM_SLIST_URL.format(secid=secid), EM_HDR, timeout=6)
@@ -2154,11 +2458,13 @@ def fetch_concepts(symbol):
             seen.add(name)
             items.append({"code": code, "name": name,
                           "pct": to_float(r.get("f3"))})
+        if not items:
+            raise ValueError("empty")
         _CONCEPT_CACHE[tcode] = {"ts": now, "items": items}
         return items
     except Exception:
         _CONCEPT_FAIL[tcode] = now
-        return []
+        return stale
 
 
 def concepts_text(items, n=3):
@@ -2349,15 +2655,42 @@ def is_etf(raw):
     return code.startswith(("15", "16", "18", "50", "51", "52", "56", "58"))
 
 
+def _fetch_em_fundamentals_snapshot(tcode):
+    """东财 push2 行情快照(fltt=2) -> 估值字段; 腾讯行情不可用时兜底。"""
+    if time.time() < _EM_QUOTE_OFF_UNTIL:
+        return {}
+    try:
+        cands = em_quote_candidates(tcode)
+        if not cands:
+            return {}
+        data = _http_json(EM_QUOTE_GET_URL.format(
+            secid=cands[0], fields="f43,f116,f117,f162,f167,f168,f174,f175"),
+            EM_HDR, timeout=6)
+        d = (data or {}).get("data") or {}
+        pe = _raw_float(d.get("f162"))
+        pb = _raw_float(d.get("f167"))
+        cap = _raw_float(d.get("f117")) or _raw_float(d.get("f116"))
+        hs = _raw_float(d.get("f168"))
+        return {"pe": pe if pe and pe > 0 else None,
+                "pb": pb if pb and pb > 0 else None,
+                "mktcap": (cap / 1e8) if cap else None,
+                "turnover": hs if hs and hs >= 0 else None,
+                "high52": _raw_float(d.get("f174")),
+                "low52": _raw_float(d.get("f175")),
+                "_fb": "eastmoney"}
+    except Exception:
+        return {}
+
+
 def fetch_tencent_fundamentals(tcode):
-    """腾讯长格式里的估值字段; 失败返回空。"""
+    """腾讯长格式里的估值字段; 腾讯不可用时回退东财行情快照; 均失败返回空。"""
     if not tcode or tcode.startswith("cr"):
         return {}
     try:
         raw = _http("https://qt.gtimg.cn/q=" + tcode, UA, timeout=6).decode("gbk", "replace")
         p = raw.split('"')[1].split("~")
         if len(p) < 50:
-            return {}
+            return _fetch_em_fundamentals_snapshot(tcode)
         us = tcode.startswith("us")
         pe = _raw_float(p[39])
         pb = None if us else _raw_float(p[46] if not tcode.startswith("hk") else p[58])
@@ -2370,7 +2703,7 @@ def fetch_tencent_fundamentals(tcode):
                 "mktcap": mktcap, "turnover": turnover,
                 "high52": h52, "low52": l52}
     except Exception:
-        return {}
+        return _fetch_em_fundamentals_snapshot(tcode)
 
 
 def _eval_sma(vals, n):
@@ -2928,6 +3261,13 @@ ANNOUNCE_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://data.eastmon
 ANNOUNCE_URL = ("https://np-anotice-stock.eastmoney.com/api/security/ann"
                 "?sr=-1&page_size={size}&page_index=1&ann_type=A&client_source=web&stock_list={code}")
 ANNOUNCE_DETAIL = "https://data.eastmoney.com/notices/detail/{code}/{art_code}.html"
+# 备用: 新浪个股公告页(GBK HTML 列表)
+SINA_ANNOUNCE_URL = ("https://vip.stock.finance.sina.com.cn/corp/go.php/"
+                     "vCB_AllBulletin/stockid/{code}.phtml")
+SINA_ANNOUNCE_BASE = "https://vip.stock.finance.sina.com.cn"
+_SINA_ANNOUNCE_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})&nbsp;\s*<a[^>]*href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", re.S)
+_TAG_RE = re.compile(r"<[^>]+>")
 
 # 利好/利空关键词(基于公告/资讯标题的启发式判定, 仅供参考; 先判利空再判利好以处理"终止回购"等)
 NEWS_NEGATIVE = (
@@ -2967,9 +3307,34 @@ def classify_announcement(title):
     return "中性"
 
 
+def _fetch_sina_announcements(code, size=60):
+    """新浪个股公告列表(东财公告接口不可用时兜底)。返回 [] 表示失败/无数据。"""
+    if not re.fullmatch(r"\d{6}", str(code or "")):
+        return []
+    hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://vip.stock.finance.sina.com.cn/"}
+    raw = _http(SINA_ANNOUNCE_URL.format(code=code), hdr, timeout=8)
+    text = raw.decode("gbk", "replace")
+    out = []
+    for date, href, title in _SINA_ANNOUNCE_RE.findall(text):
+        title = _TAG_RE.sub("", title).replace("&nbsp;", " ").strip()
+        if not title:
+            continue
+        url = href if href.startswith("http") else SINA_ANNOUNCE_BASE + href
+        out.append({
+            "date": date,
+            "title": title,
+            "art_code": url,
+            "impact": classify_announcement(title),
+        })
+        if len(out) >= size:
+            break
+    return out
+
+
 def fetch_announcements(code, size=60):
-    """东财 A股公告: 返回 list[dict(date, title, art_code, impact)], 带 TTL 缓存。
-    code 为 6 位数字 A股代码(如 600519)。"""
+    """A股公告: 东财(主) -> 新浪公告页(备用)。
+    返回 list[dict(date, title, art_code, impact)], 带 TTL 缓存。
+    code 为 6 位数字 A股代码(如 600519)。art_code 为 http 开头时即完整详情链接。"""
     now = time.time()
     hit = _ANNOUNCE_CACHE.get(code)
     if hit and now - hit[0] < _ANNOUNCE_TTL:
@@ -2988,7 +3353,13 @@ def fetch_announcements(code, size=60):
             })
     except Exception:
         pass
-    _ANNOUNCE_CACHE[code] = (now, out)
+    if not out:
+        try:
+            out = _fetch_sina_announcements(code, size)
+        except Exception:
+            out = []
+    # 空结果只缓存 60 秒, 便于接口恢复后尽快刷新
+    _ANNOUNCE_CACHE[code] = ((now if out else now - _ANNOUNCE_TTL + 60.0), out)
     return out
 
 
@@ -3030,8 +3401,39 @@ def _parse_dt(s):
         return None
 
 
+def _fetch_tencent_stock_news(mkt, disp, qt_code="", size=40):
+    """腾讯个股资讯(东财资讯接口不可用时兜底): 近 24h 条目 [{time,title,url,impact}]。
+    接口: type=2 为新闻流(带 time), type=1 为研报(一般非当日, 不取)。"""
+    if mkt == "us":
+        sym = "us" + (disp or "").upper()
+    else:
+        sym = mkt + disp
+    url = ("https://proxy.finance.qq.com/ifzqgtimg/appstock/news/info/search"
+           f"?symbol={sym}&type=2&page=1&n={max(1, int(size))}")
+    hdr = {"User-Agent": UA["User-Agent"], "Referer": "https://gu.qq.com/"}
+    data = _http_json(url, hdr, timeout=8)
+    data = data.get("data") or {}
+    lst = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(lst, list):
+        lst = data.get("list") if isinstance(data, dict) else []
+    now = time.time()
+    out = []
+    for it in lst or []:
+        t = str(it.get("time") or it.get("create_time") or "")[:19]
+        ts = _parse_dt(t)
+        if ts is None or not (0 <= now - ts <= NEWS_WINDOW_H * 3600):
+            continue
+        title = (it.get("title") or "").strip()
+        if not title:
+            continue
+        out.append({"time": t[5:16], "title": title,
+                    "url": it.get("url") or "",
+                    "impact": classify_announcement(title)})
+    return out
+
+
 def fetch_stock_news(mkt, disp, qt_code="", size=40):
-    """东财个股资讯: 取最近 size 条, 过滤出近 24h 内条目并标注利好/利空。
+    """个股资讯: 东财(主) -> 腾讯资讯(备用)。取最近 size 条, 过滤出近 24h 内条目并标注利好/利空。
     返回 (items24h, stats): items=[{time,title,url,impact}], stats={n_pos,n_neg}。带 10 分钟 TTL 缓存。"""
     key = em_news_code(mkt, disp, qt_code)
     now = time.time()
@@ -3057,7 +3459,18 @@ def fetch_stock_news(mkt, disp, qt_code="", size=40):
                           "url": it.get("Art_Url") or "", "impact": impact})
     except Exception:
         pass
-    _STOCK_NEWS_CACHE[key] = (now, items, stats)
+    if not items:
+        try:
+            items = _fetch_tencent_stock_news(mkt, disp, qt_code, size)
+            for it in items:
+                if it["impact"] == "利好":
+                    stats["n_pos"] += 1
+                elif it["impact"] == "利空":
+                    stats["n_neg"] += 1
+        except Exception:
+            items = []
+    # 空结果只缓存 2 分钟, 便于接口恢复后尽快刷新
+    _STOCK_NEWS_CACHE[key] = ((now if items else now - _STOCK_NEWS_TTL + 120.0), items, stats)
     return items, stats
 
 
@@ -3068,14 +3481,41 @@ def fetch_stock_news(mkt, disp, qt_code="", size=40):
 ZB_URL = ("https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size={n}"
           "&zhibo_id=152&tag_id=0&dire=f&dpc=1")
 ZB_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://finance.sina.com.cn/7x24/"}
+# 备用: 东方财富 7x24 快讯(返回 var ajaxResult={...} 形式的 JS 文本)
+EM_KUAIXUN_URL = "https://newsapi.eastmoney.com/kuaixun/v1/getlist_102_ajaxResult_{n}_1_.html"
+EM_KUAIXUN_HDR = {"User-Agent": UA["User-Agent"], "Referer": "https://kuaixun.eastmoney.com/"}
+
+
+def _fetch_em_flash_news(n=50):
+    n = max(1, min(int(n), 100))
+    raw = _http(EM_KUAIXUN_URL.format(n=n), EM_KUAIXUN_HDR, timeout=8)
+    text = raw.decode("utf-8", "replace")
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b <= a:
+        return []
+    data = json.loads(text[a:b + 1])
+    out = []
+    for it in data.get("LivesList") or []:
+        title = (it.get("title") or "").strip()
+        digest = (it.get("digest") or "").strip()
+        txt = title or digest
+        if not txt:
+            continue
+        out.append({"time": str(it.get("showtime") or "")[5:16],
+                    "text": txt, "url": it.get("url_w") or "",
+                    "impact": classify_announcement(txt)})
+        if len(out) >= n:
+            break
+    return out
 
 
 def fetch_flash_news(n=50):
-    """新浪 7x24 财经快讯(最新 n 条, 新->旧): list[dict(time,text,impact,url)]。失败返回 []。"""
+    """7x24 财经快讯(最新 n 条, 新->旧): list[dict(time,text,impact,url)]。
+    新浪直播(主) -> 东方财富快讯(备用)。均失败返回 []。"""
+    out = []
     try:
         data = _http_json(ZB_URL.format(n=n), ZB_HDR, timeout=8)
         feed = ((data.get("result") or {}).get("data") or {}).get("feed") or {}
-        out = []
         for it in feed.get("list") or []:
             text = (it.get("rich_text") or "").strip()
             if not text:
@@ -3083,9 +3523,14 @@ def fetch_flash_news(n=50):
             out.append({"time": str(it.get("create_time") or "")[5:16],
                         "text": text, "url": it.get("docurl") or "",
                         "impact": classify_announcement(text)})
-        return out
     except Exception:
-        return []
+        out = []
+    if not out:
+        try:
+            out = _fetch_em_flash_news(n)
+        except Exception:
+            out = []
+    return out
 
 
 def fmt_news(r):
@@ -5100,7 +5545,8 @@ class StockMonitorApp:
             return
         art = tree.item(sel[0], "values")[3]
         if art:
-            webbrowser.open(ANNOUNCE_DETAIL.format(code=code, art_code=art))
+            url = art if str(art).startswith("http") else ANNOUNCE_DETAIL.format(code=code, art_code=art)
+            webbrowser.open(url)
 
     # ---------------- 24h消息面弹窗(三市场) ----------------
     def _open_news24(self, code):
