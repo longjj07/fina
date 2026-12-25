@@ -10,7 +10,7 @@
 
 流程:
   1) 取今日成交额前 N 的 A 股作为研究股票池;
-  2) 抓取日K, 计算 40+ 个量价/流动性/形态/市场因子;
+  2) 抓取日K, 计算 100+ 个量价/流动性/形态/K线走势/技术指标/市场因子;
   3) 以「次日开盘买入、持有 h 日收盘卖出」为前瞻收益, 计算逐日横截面 RankIC;
   4) 按 ICIR、覆盖率、t 值、方向一致性筛选因子, 并剔除高相关因子;
   5) 前 70% 日期训练权重, 后 30% 日期做样本外检验;
@@ -927,6 +927,8 @@ FACTOR_DEFS = {
     "rsi_14": ("RSI14", "trend", "(RSI-50)/50"),
     "macd_hist": ("MACD柱", "trend", "(DIF-DEA)/close"),
     "max_ret_20": ("20日最大单日涨幅", "momentum", "max(日收益, 20日)"),
+    "risk_adj_mom_20": ("风险调整动量20日", "momentum", "(C_t/C_{t-20}-1)/(std(log收益,20)×√20)"),
+    "risk_adj_mom_60": ("风险调整动量60日", "momentum", "(C_t/C_{t-60}-1)/(std(log收益,60)×√60)"),
     "realvol_5": ("5日已实现波动", "volatility", "std(log收益,5)*sqrt(252)"),
     "realvol_20": ("20日已实现波动", "volatility", "std(log收益,20)*sqrt(252)"),
     "realvol_60": ("60日已实现波动", "volatility", "std(log收益,60)*sqrt(252)"),
@@ -937,12 +939,15 @@ FACTOR_DEFS = {
     "skew_20": ("20日收益偏度", "volatility", "日收益三阶矩"),
     "kurt_20": ("20日收益峰度", "volatility", "日收益四阶矩"),
     "autocorr_20": ("收益自相关", "volatility", "lag1 自相关(20日)"),
+    "idio_vol_60": ("60日特质波动", "volatility", "realvol60×√(1-corr60²)"),
     "volratio_5": ("5日/20日量比", "liquidity", "mean(V,5)/mean(V,20)"),
     "vol_trend_20": ("20日量能趋势", "liquidity", "log(volume) 对时间 OLS 斜率"),
     "vol_cv_20": ("20日量能变异", "liquidity", "std(V,20)/mean(V,20)"),
     "amihud_20": ("Amihud非流动性", "liquidity", "mean(|r|/(close*volume))"),
     "pv_corr_20": ("量价相关性", "liquidity", "corr(收益, log量变化)"),
     "obv_slope_20": ("OBV斜率", "liquidity", "20日OBV变化/平均量"),
+    "vol_surge_1": ("当日量能突增", "liquidity", "V_t/前19日均量-1"),
+    "obv_slope_5": ("5日OBV斜率", "liquidity", "(OBV_t-OBV_{t-5})/(MA5(V)×5)"),
     "mfi_14": ("MFI14", "liquidity", "(MFI-50)/50"),
     "close_pos_5": ("5日收盘位置", "pattern", "mean((C-L)/(H-L))"),
     "close_pos_20": ("20日收盘位置", "pattern", "mean((C-L)/(H-L))"),
@@ -950,6 +955,19 @@ FACTOR_DEFS = {
     "lower_shadow_20": ("20日下影线", "pattern", "mean((min(O,C)-L)/C)"),
     "pos_day_ratio_20": ("20日上涨天数占比", "pattern", "mean(ret>0)"),
     "gap_20": ("20日跳空幅度", "pattern", "mean((O_t-C_{t-1})/C_{t-1})"),
+    # ---- K线形态与走势结构(收盘位置/实体/影线/通道/量价配合) ----
+    "cmf_20": ("资金流量CMF20", "pattern", "Σ(V×((C-L)-(H-C))/(H-L),20)/ΣV"),
+    "vwap_dev_20": ("VWAP偏离20日", "pattern", "C_t/VWAP20-1"),
+    "amt_up_ratio_20": ("上涨日量占比20日", "pattern", "Σ(V|上涨,20)/Σ(V,20)-0.5"),
+    "kline_body_20": ("阳线实体占比20日", "pattern", "mean((C-O)/(H-L),20)"),
+    "intraday_ret_5": ("5日日内收益", "pattern", "Σlog(C/O,5)"),
+    "intraday_ret_20": ("20日日内收益", "pattern", "Σlog(C/O,20)"),
+    "upper_shadow_5": ("5日上影线", "pattern", "mean((H-max(O,C))/C,5)"),
+    "lower_shadow_5": ("5日下影线", "pattern", "mean((min(O,C)-L)/C,5)"),
+    "donchian_pos_20": ("唐奇安通道位置", "pattern", "(C-min(L,20))/(max(H,20)-min(L,20))-0.5"),
+    "high_60_prox": ("距60日高点", "pattern", "C_t/max(H,60)-1"),
+    "breakout_20": ("20日高点突破", "pattern", "C_t/max(H_{t-20..t-1})-1"),
+    "vw_ret_20": ("量加权收益20日", "pattern", "Σ(r×V,20)/Σ(V,20)"),
     "beta_60": ("60日Beta", "market", "cov(r, index)/var(index)"),
     "corr_60": ("60日指数相关", "market", "corr(r, index)"),
     "resid_mom_20": ("20日残差动量", "market", "ret20 - beta*index_ret20"),
@@ -979,6 +997,15 @@ FACTOR_DEFS = {
     "ma_fresh": ("均线信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
     "vol_ma_cross": ("量均线5/20", "indicator", "MA5(V)/MA20(V)-1"),
     "vol_fresh": ("量能信号新鲜度", "indicator", "方向×距上次交叉天数衰减"),
+    "boll_bw_20": ("布林带宽", "indicator", "(上轨-下轨)/中轨"),
+    "boll_bw_chg_20": ("布林带宽变化20日", "indicator", "带宽_t/带宽_{t-20}-1"),
+    "aroon_osc_25": ("Aroon振荡器25", "indicator", "(AroonUp-AroonDown)/100"),
+    "rsi14_slope_5": ("RSI14五日变化", "indicator", "(RSI14_t-RSI14_{t-5})/50"),
+    "adx_slope_5": ("ADX五日变化", "indicator", "(ADX_t-ADX_{t-5})/100"),
+    "ma_align": ("均线多头排列", "indicator", "[(MA5>MA10)+(MA10>MA20)+(MA20>MA60)-1.5]/1.5"),
+    "ma20_slope_5": ("MA20五日斜率", "indicator", "MA20_t/MA20_{t-5}-1"),
+    "trend_lin_20": ("趋势线性度20日", "indicator", "corr(logC, 时间, 20)"),
+    "macd_hist_slope_5": ("MACD柱五日变化", "indicator", "Δ(DIF-DEA)(5日)/close"),
     # 资金流(东财主力资金: 大单+超大单净额; A股/ETF/港股/美股通用)
     "flow_main_1": ("主力净占比1日", "flow", "主力净流入/成交额"),
     "flow_main_5": ("主力净占比5日", "flow", "5日主力净占比均值"),
@@ -1019,6 +1046,9 @@ FACTOR_PRIOR.update({
     "mfi_14": (0, "资金流指标：方向依赖周期，不设先验"),
     "skew_20": (-1, "彩票偏好：高偏度股票未来收益偏低"),
     "kurt_20": (0, "峰度：极端波动方向不稳定"),
+    "autocorr_20": (0, "收益自相关：动量延续与短线反转相互抵消，方向随周期变化"),
+    "mdd_60": (1, "60日最大回撤为负值, 回撤越浅(数值越高)代表走势越稳"),
+    "max_ret_20": (-1, "彩票效应：20日最大单日涨幅过高代表投机情绪，未来收益偏低"),
     "upper_shadow_20": (-1, "上影线长代表上方抛压"),
     "lower_shadow_20": (1, "下影线长代表下方承接"),
     "gap_20": (0, "跳空：方向依赖消息与情绪"),
@@ -1069,6 +1099,32 @@ FACTOR_PRIOR.update({
     "sp_ttm": (1, "营收市值比高(低PS)的价值效应"),
     "ep_chg_20": (1, "盈利收益率改善代表估值消化或盈利上修"),
     "pb_pct_120": (-1, "PB处于历史高位代表估值偏贵, 未来收益偏低"),
+    "risk_adj_mom_20": (1, "风险调整后的相对强势比原始涨幅更稳定"),
+    "risk_adj_mom_60": (1, "中期风险调整动量常优于原始动量"),
+    "idio_vol_60": (-1, "特质波动异象：高特质波动股票未来收益偏低"),
+    "vol_surge_1": (0, "单日放量既是资金进场也可能是情绪高潮，方向依赖所处位置"),
+    "obv_slope_5": (1, "短期OBV上行代表量价配合"),
+    "cmf_20": (1, "资金流量指标为正代表收盘偏强且有成交量确认"),
+    "vwap_dev_20": (0, "站上VWAP代表买盘主导，但偏离过大也可能超买回落，不设先验"),
+    "amt_up_ratio_20": (1, "放量日多为上涨日代表量价健康"),
+    "kline_body_20": (1, "阳线实体占比高代表多头控盘"),
+    "intraday_ret_5": (0, "日内收益方向不稳定：尾盘拉升既有承接也有诱多"),
+    "intraday_ret_20": (0, "日内收益方向不稳定"),
+    "upper_shadow_5": (-1, "短周期上影线长代表抛压"),
+    "lower_shadow_5": (1, "短周期下影线长代表承接"),
+    "donchian_pos_20": (1, "通道位置高代表处于短期强势区"),
+    "high_60_prox": (0, "距高点远近：强势股接近高点，但追高也有回落风险"),
+    "breakout_20": (1, "突破20日高点代表强势延续"),
+    "vw_ret_20": (0, "量加权收益：放量上涨与放量下跌相互抵消，方向依赖周期"),
+    "boll_bw_20": (0, "带宽代表波动水平，方向不稳定"),
+    "boll_bw_chg_20": (0, "带宽变化：波动放大可能向上也可能向下"),
+    "aroon_osc_25": (1, "Aroon振荡器为正代表近期高点比低点更新"),
+    "rsi14_slope_5": (1, "RSI上行代表动能改善"),
+    "adx_slope_5": (0, "趋势强度变化不区分方向"),
+    "ma_align": (1, "均线多头排列代表趋势结构完整"),
+    "ma20_slope_5": (1, "中期均线上行代表趋势向上"),
+    "trend_lin_20": (1, "价格沿直线稳定上行代表趋势健康"),
+    "macd_hist_slope_5": (1, "MACD柱持续放大代表动能增强"),
 })
 
 
@@ -2901,6 +2957,28 @@ def _wr_series(h, l, c, n=14):
     return out
 
 
+def _aroon_osc_series(h, l, n=25):
+    """Aroon 振荡器: (AroonUp - AroonDown)/100, 窗口 n+1 日, 取值 [-1, 1]。"""
+    ln = len(h)
+    out = [None] * ln
+    for i in range(n, ln):
+        hh = max(h[i - n:i + 1])
+        ll = min(l[i - n:i + 1])
+        since_hi = since_lo = n
+        for j in range(i, i - n - 1, -1):
+            if h[j] >= hh:
+                since_hi = i - j
+                break
+        for j in range(i, i - n - 1, -1):
+            if l[j] <= ll:
+                since_lo = i - j
+                break
+        up = 100.0 * (n - since_hi) / n
+        dn = 100.0 * (n - since_lo) / n
+        out[i] = (up - dn) / 100.0
+    return out
+
+
 def _cci_series(h, l, c, n=20):
     ln = len(c)
     tp = [(h[i] + l[i] + c[i]) / 3.0 for i in range(ln)]
@@ -3139,6 +3217,31 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
                               else ma5_[i] - ma20_[i] for i in range(n)])
     vol_fresh_ = _cross_fresh([None if vma5_[i] is None or vma20_[i] is None
                                else vma5_[i] - vma20_[i] for i in range(n)])
+    # K线形态 / 走势结构序列
+    mf_raw = [(((c[j] - l[j]) - (h[j] - c[j])) / (h[j] - l[j])) * v[j]
+              if h[j] > l[j] else 0.0 for j in range(n)]
+    tp_raw = [(h[j] + l[j] + c[j]) / 3.0 for j in range(n)]
+    tpv_raw = [tp_raw[j] * v[j] for j in range(n)]
+    vsum20_ = _roll_sum(v, 20)
+    cmf_ = _roll_sum(mf_raw, 20)
+    tpv20_ = _roll_sum(tpv_raw, 20)
+    upv20_ = _roll_sum([v[j] if (r[j] or 0.0) > 0 else 0.0 for j in range(n)], 20)
+    body_ = _roll_mean([((c[j] - o[j]) / (h[j] - l[j])) if h[j] > l[j] else 0.0
+                        for j in range(n)], 20)
+    intr = [math.log(c[j] / o[j]) if (c[j] > 0 and o[j] > 0) else None
+            for j in range(n)]
+    intr5_ = _roll_sum(intr, 5)
+    intr20_ = _roll_sum(intr, 20)
+    up_sh5_ = _roll_mean(up_sh, 5)
+    lo_sh5_ = _roll_mean(lo_sh, 5)
+    vwr_ = _roll_sum([None if r[j] is None else r[j] * v[j] for j in range(n)], 20)
+    # 技术指标补充序列
+    bw_ = [None if (bmid_[j] is None or bup_[j] is None or blow_[j] is None
+                    or not bmid_[j] or bmid_[j] <= 0)
+           else (bup_[j] - blow_[j]) / bmid_[j] for j in range(n)]
+    aroon_ = _aroon_osc_series(h, l, 25)
+    tlin_ = _roll_corr([x if x > 0 else None for x in logc],
+                       [float(j) for j in range(n)], 20)
     # 资金流序列(按交易日对齐; 无数据的日期为 None)
     fmap = {}
     for row in flow_rows or []:
@@ -3233,6 +3336,10 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
         if macd[i] is not None and signal[i] is not None:
             f["macd_hist"] = (macd[i] - signal[i]) / base
         f["max_ret_20"] = max(r[i - 19:i + 1])
+        for k in (20, 60):
+            s = vol_[k][i]
+            if i >= k and s and s[2] and s[2] > 0:
+                f[f"risk_adj_mom_{k}"] = (base / c[i - k] - 1.0) / (s[2] * math.sqrt(k))
 
         # 波动
         for k in (5, 20, 60):
@@ -3248,6 +3355,10 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
         if sk_[i]:
             f["skew_20"], f["kurt_20"] = sk_[i]
         f["autocorr_20"] = autoc_[i]
+        s60 = vol_[60][i]
+        if s60 and s60[2] and corr_[i] is not None:
+            f["idio_vol_60"] = (s60[2] * math.sqrt(TRADING_DAYS)
+                                * math.sqrt(max(0.0, 1.0 - corr_[i] ** 2)))
 
         # 量能 / 流动性
         s5, s20 = vol5_[i], vol20_[i]
@@ -3261,6 +3372,13 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
         f["pv_corr_20"] = pv_[i]
         if i >= 20 and s20 and s20[1]:
             f["obv_slope_20"] = (obv[i] - obv[i - 20]) / (s20[1] * 20.0)
+        if i >= 20 and s20 and s20[1] and s20[1] > 0:
+            # 当日量 / 前19日均量(不含当日), 避免当日巨量把均量自身抬高
+            prev_v = (s20[1] * 20.0 - v[i]) / 19.0
+            if prev_v > 0:
+                f["vol_surge_1"] = v[i] / prev_v - 1.0
+        if i >= 5 and s5 and s5[1] and s5[1] > 0:
+            f["obv_slope_5"] = (obv[i] - obv[i - 5]) / (s5[1] * 5.0)
         f["mfi_14"] = _mfi(o, h, l, c, v, i)
 
         # 形态
@@ -3270,6 +3388,34 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
         f["lower_shadow_20"] = lo_sh_[i]
         f["pos_day_ratio_20"] = posday_[i]
         f["gap_20"] = gap_[i]
+        # K线形态与走势结构
+        if vsum20_[i] and vsum20_[i] > 0:
+            f["cmf_20"] = cmf_[i] / vsum20_[i]
+            f["amt_up_ratio_20"] = upv20_[i] / vsum20_[i] - 0.5
+            if i >= 20 and tpv20_[i] and tpv20_[i] > 0:
+                f["vwap_dev_20"] = base / (tpv20_[i] / vsum20_[i]) - 1.0
+        f["kline_body_20"] = body_[i]
+        if intr5_[i] is not None:
+            f["intraday_ret_5"] = intr5_[i]
+        if intr20_[i] is not None:
+            f["intraday_ret_20"] = intr20_[i]
+        f["upper_shadow_5"] = up_sh5_[i]
+        f["lower_shadow_5"] = lo_sh5_[i]
+        if i >= 19:
+            hh20 = max(h[i - 19:i + 1])
+            ll20 = min(l[i - 19:i + 1])
+            if hh20 > ll20:
+                f["donchian_pos_20"] = (base - ll20) / (hh20 - ll20) - 0.5
+        if i >= 59:
+            hh60 = max(h[i - 59:i + 1])
+            if hh60 > 0:
+                f["high_60_prox"] = base / hh60 - 1.0
+        if i >= 20:
+            hh_prev = max(h[i - 20:i])
+            if hh_prev > 0:
+                f["breakout_20"] = base / hh_prev - 1.0
+        if i >= 20 and vsum20_[i] and vsum20_[i] > 0 and vwr_[i] is not None:
+            f["vw_ret_20"] = vwr_[i] / vsum20_[i]
 
         # 市场
         beta = beta_[i]
@@ -3328,6 +3474,29 @@ def compute_symbol_factors(bars, index_ret_by_date, index_ret20_by_date,
             f["vol_ma_cross"] = vma5_[i] / vma20_[i] - 1.0
             if vol_fresh_[i] is not None:
                 f["vol_fresh"] = vol_fresh_[i]
+        # 技术指标补充: 布林带宽 / Aroon / RSI与ADX斜率 / 均线排列与斜率 / 趋势线性度
+        if bw_[i] is not None:
+            f["boll_bw_20"] = bw_[i]
+            if i >= 20 and bw_[i - 20]:
+                f["boll_bw_chg_20"] = bw_[i] / bw_[i - 20] - 1.0
+        if aroon_[i] is not None:
+            f["aroon_osc_25"] = aroon_[i]
+        if rsi[i] is not None and i >= 5 and rsi[i - 5] is not None:
+            f["rsi14_slope_5"] = (rsi[i] - rsi[i - 5]) / 50.0
+        if adx_[i] is not None and i >= 5 and adx_[i - 5] is not None:
+            f["adx_slope_5"] = (adx_[i] - adx_[i - 5]) / 100.0
+        if m5 and m10 and m20 and m60:
+            cnt = ((1 if m5 > m10 else 0) + (1 if m10 > m20 else 0)
+                   + (1 if m20 > m60 else 0))
+            f["ma_align"] = (cnt - 1.5) / 1.5
+        if m20 and i >= 5 and ma20_[i - 5]:
+            f["ma20_slope_5"] = m20 / ma20_[i - 5] - 1.0
+        if tlin_[i] is not None:
+            f["trend_lin_20"] = tlin_[i]
+        if (macd[i] is not None and signal[i] is not None and i >= 5
+                and macd[i - 5] is not None and signal[i - 5] is not None):
+            f["macd_hist_slope_5"] = (((macd[i] - signal[i])
+                                       - (macd[i - 5] - signal[i - 5])) / base)
 
         # 资金流(主力=大单+超大单; 东财口径)
         if fmain[i] is not None:
@@ -3994,7 +4163,7 @@ def select_weights(panel, stats, date_indices, min_coverage=0.5,
     S = len(panel.symbols)
     # 5 日周期 + 短回看时有效 IC 日期天然较少, 门槛随之放宽, 但不低于 8 天
     min_dates = min(20, max(8, len(date_indices) // 2))
-    # 42 个因子同时检验, 样本越长越应提高 t 门槛以控制假阳性
+    # 因子数量较多时同时检验, 样本越长越应提高 t 门槛以控制假阳性
     t_gate = min_t if min_t is not None else (2.0 if len(date_indices) >= 60 else 1.5)
 
     qv = _bh_qvalues(stats) if use_fdr else {}
@@ -5121,6 +5290,30 @@ def _run_selftest():
         abs(full[cut_date][k] - trunc[cut_date][k]) < 1e-9
         for k in ("ret_5", "realvol_20", "rsi_14", "ma_dev_20")
         if k in full[cut_date] and k in trunc[cut_date]))
+    new_keys = ("risk_adj_mom_20", "risk_adj_mom_60", "idio_vol_60",
+                "vol_surge_1", "obv_slope_5", "cmf_20", "vwap_dev_20",
+                "amt_up_ratio_20", "kline_body_20", "intraday_ret_5",
+                "intraday_ret_20", "upper_shadow_5", "lower_shadow_5",
+                "donchian_pos_20", "high_60_prox", "breakout_20", "vw_ret_20",
+                "boll_bw_20", "boll_bw_chg_20", "aroon_osc_25",
+                "rsi14_slope_5", "adx_slope_5", "ma_align", "ma20_slope_5",
+                "trend_lin_20", "macd_hist_slope_5")
+    check("new kline/indicator factors present",
+          all(k in full[cut_date] for k in new_keys))
+    check("new factors truncation invariance", all(
+        abs(full[cut_date][k] - trunc[cut_date][k]) < 1e-9
+        for k in new_keys
+        if k in full[cut_date] and k in trunc[cut_date]))
+    check("cmf/aroon/trend_lin bounds", all(
+        (not ("cmf_20" in row and abs(row["cmf_20"]) > 1.0001))
+        and (not ("aroon_osc_25" in row and abs(row["aroon_osc_25"]) > 1.0001))
+        and (not ("trend_lin_20" in row and abs(row["trend_lin_20"]) > 1.0001))
+        for row in full.values()))
+    up_bars = [(f"d{i}", 10.0 + i, 10.0 + i, 10.5 + i, 9.5 + i, 1.0)
+               for i in range(40)]
+    aroon_up = _aroon_osc_series([b[3] for b in up_bars],
+                                 [b[4] for b in up_bars], 25)
+    check("aroon oscillator monotonic", abs((aroon_up[-1] or 0) - 1.0) < 1e-9)
 
     panel = build_panel(bars_by_symbol, idx_bars, lookback=200, horizon=1)
     check("panel dimensions", len(panel.symbols) == len(bars_by_symbol) and len(panel.dates) == 200)

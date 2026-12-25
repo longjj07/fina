@@ -2655,6 +2655,24 @@ def is_etf(raw):
     return code.startswith(("15", "16", "18", "50", "51", "52", "56", "58"))
 
 
+# 自选盯盘的分市场页面: (key, 标签)
+WATCH_PAGES = (("all", "全部"), ("a", "A股"), ("etf", "ETF"), ("hk", "港股"),
+               ("us", "美股"), ("cr", "加密"))
+
+
+def watch_market_key(raw):
+    """自选股所属市场页: a=A股(沪/深/北), etf=ETF/LOF, hk/us/cr; 无法识别的按 A股 处理。"""
+    c = classify_symbol(raw)
+    if not c:
+        return "a"
+    mkt = c[2]
+    if mkt in ("sh", "sz", "bj"):
+        return "etf" if is_etf(raw) else "a"
+    if mkt in ("hk", "us", "cr"):
+        return mkt
+    return "a"
+
+
 def _fetch_em_fundamentals_snapshot(tcode):
     """东财 push2 行情快照(fltt=2) -> 估值字段; 腾讯行情不可用时兜底。"""
     if time.time() < _EM_QUOTE_OFF_UNTIL:
@@ -3790,6 +3808,9 @@ class StockMonitorApp:
         self._queue = queue.Queue()
         self._refresh_event = threading.Event()
         self._lock = threading.Lock()
+        self._add_queue = queue.Queue()   # 新增自选立即单只抓取的行情, 不等下一轮全量刷新
+        self._add_inflight = set()
+        self._added_quotes = {}           # sym -> (data, market), 主循环尚未接管前先顶用
         self._screen_busy = False
         self._screen_queue = queue.Queue()
 
@@ -3805,9 +3826,11 @@ class StockMonitorApp:
         self.screen_page = 0
         self.screen_page_size = 50
 
-        # 自选盯盘排序状态
-        self.watch_sort_col = None
-        self.watch_sort_desc = False
+        # 自选盯盘排序状态(按市场页分别记录)与当前页
+        self.watch_sort = {}         # page_key -> (col, desc)
+        self.watch_page = "all"
+        # 表格行拖动排序状态(按 Treeview 实例保存: 自选自选分页 / 因子筛选结果)
+        self._drag_states = {}
 
         # 选股器排序状态(表头点击)
         self.screen_sort_col = None
@@ -3867,6 +3890,8 @@ class StockMonitorApp:
             self.watchlist = [str(t).upper() for t in cfg.get("watchlist", DEFAULT_WATCHLIST)]
             self.interval = int(cfg.get("interval", 1))
             self.cn_color = bool(cfg.get("cn_color", True))
+            _wp = str(cfg.get("watch_page", "all"))
+            self.watch_page = _wp if _wp in {k for k, _ in WATCH_PAGES} else "all"
             self.screen_market = str(cfg.get("screen_market", "a"))
             if self.screen_market not in ("a", "us", "etf"):
                 self.screen_market = "a"
@@ -3908,6 +3933,7 @@ class StockMonitorApp:
             self.watchlist = list(DEFAULT_WATCHLIST)
             self.interval = 1
             self.cn_color = True
+            self.watch_page = "all"
             self.screen_market = "a"
             self.wencai_cookie = ""
             self.wencai_last_query = ""
@@ -3935,6 +3961,7 @@ class StockMonitorApp:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump({"watchlist": self.watchlist, "interval": self.interval,
                            "cn_color": self.cn_color,
+                           "watch_page": getattr(self, "watch_page", "all"),
                            "screen_market": getattr(self, "screen_market", "a"),
                            "wencai_cookie": getattr(self, "wencai_cookie", ""),
                            "wencai_last_query": getattr(self, "wencai_last_query", ""),
@@ -4028,6 +4055,16 @@ class StockMonitorApp:
         style.map("Treeview.Heading",
                   background=[("active", BG_HOVER)],
                   foreground=[("active", FG_TEXT)])
+        # 自选分市场页面标签(胶囊按钮风格)
+        style.configure("PageTab.TLabel", background=BG_CARD, foreground=FG_MUTED,
+                        bordercolor=BORDER, relief="flat", padding=(12, 4),
+                        font=("Microsoft YaHei", 9))
+        style.map("PageTab.TLabel",
+                  background=[("active", BG_HOVER)],
+                  foreground=[("active", FG_TEXT)])
+        style.configure("PageTabOn.TLabel", background=ACCENT, foreground="#0B0E11",
+                        bordercolor=ACCENT, relief="flat", padding=(12, 4),
+                        font=("Microsoft YaHei", 9, "bold"))
         style.configure("Vertical.TScrollbar", background=BG_CARD, troughcolor=BG_ROOT,
                         arrowcolor=FG_MUTED, bordercolor=BG_ROOT)
         style.configure("Horizontal.TScrollbar", background=BG_CARD, troughcolor=BG_ROOT,
@@ -4111,7 +4148,7 @@ class StockMonitorApp:
         ctrl.add(ttk.Checkbutton(ctrl, text="红涨绿跌", variable=self.color_var,
                                  command=self._toggle_color), padx=(8, 2))
 
-        # 表格
+        # 表格: 按市场分页面(全部 / A股 / ETF / 港股 / 美股 / 加密)
         cols = ("mkt", "code", "name", "concept", "price", "change", "pct", "pct_prev", "delta",
                 "flowamt", "flowpct", "lhb", "open", "high", "low", "prev", "volume", "time")
         headers = ("市场", "代码", "名称", "概念/板块", "现价", "涨跌", "涨跌幅", "昨涨幅", "涨幅差",
@@ -4119,32 +4156,59 @@ class StockMonitorApp:
         widths = (48, 76, 108, 190, 82, 82, 82, 76, 76, 100, 92, 118, 78, 78, 78, 78, 90, 128)
         self.watch_cols = cols
         self.watch_headers = dict(zip(cols, headers))
-        tf = ttk.Frame(self.tab_watch, padding=(8, 4))
-        tf.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(tf, columns=cols, show="headings")
-        for c, h, w in zip(cols, headers, widths):
-            self.tree.heading(c, text=h, command=lambda col=c: self._sort_watch(col))
-            self.tree.column(c, width=w, anchor="e")
-        for c in ("name", "code", "mkt", "concept"):
-            self.tree.column(c, anchor="w")
-        self.tree.column("time", anchor="center")
-        vsb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(tf, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        vsb.grid(row=0, column=1, sticky="ns")
-        hsb.grid(row=1, column=0, sticky="ew")
-        tf.rowconfigure(0, weight=1)
-        tf.columnconfigure(0, weight=1)
-        self.tree.tag_configure("up", foreground=COLOR_UP_DEFAULT)
-        self.tree.tag_configure("down", foreground=COLOR_DOWN_DEFAULT)
-        self.tree.tag_configure("flat", foreground=COLOR_FLAT)
-        self.tree.bind("<Double-1>", self._open_detail)
-        self.tree.bind("<Button-3>", self._on_watch_right_click)
+        self.watch_table = ttk.Frame(self.tab_watch, padding=(8, 4))
+        self.watch_table.pack(fill="both", expand=True)
+        # 页面标签行(胶囊按钮): 全部 / A股 / ETF / 港股 / 美股 / 加密
+        tabrow = ttk.Frame(self.watch_table)
+        tabrow.pack(fill="x", pady=(0, 4))
+        self.watch_page_tabs = {}
+        self.watch_page_counts = {}
+        for key, label in WATCH_PAGES:
+            lbl = ttk.Label(tabrow, text=f"  {label}  ", style="PageTab.TLabel",
+                            cursor="hand2")
+            lbl.pack(side="left", padx=(0, 4))
+            lbl.bind("<Button-1>", lambda e, k=key: self._select_watch_page(k, persist=True))
+            self.watch_page_tabs[key] = lbl
+        body = ttk.Frame(self.watch_table)
+        body.pack(fill="both", expand=True)
+        self.watch_trees = {}
+        self.watch_tree_frames = {}
+        for key, _label in WATCH_PAGES:
+            tf = ttk.Frame(body)
+            self.watch_tree_frames[key] = tf
+            tree = ttk.Treeview(tf, columns=cols, show="headings")
+            for c, h, w in zip(cols, headers, widths):
+                tree.heading(c, text=h, command=lambda col=c, k=key: self._sort_watch(col, k))
+                tree.column(c, width=w, anchor="e")
+            for c in ("name", "code", "mkt", "concept"):
+                tree.column(c, anchor="w")
+            tree.column("time", anchor="center")
+            vsb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+            hsb = ttk.Scrollbar(tf, orient="horizontal", command=tree.xview)
+            tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            vsb.grid(row=0, column=1, sticky="ns")
+            hsb.grid(row=1, column=0, sticky="ew")
+            tf.rowconfigure(0, weight=1)
+            tf.columnconfigure(0, weight=1)
+            tree.tag_configure("up", foreground=COLOR_UP_DEFAULT)
+            tree.tag_configure("down", foreground=COLOR_DOWN_DEFAULT)
+            tree.tag_configure("flat", foreground=COLOR_FLAT)
+            tree.tag_configure("dragrow", background="#3A2F0B")
+            tree.bind("<Double-1>", self._open_detail)
+            tree.bind("<Button-3>", self._on_watch_right_click)
+            # 拖动行调整本页市场范围内自选股的顺序(松手后写回配置)
+            self._bind_tree_drag(
+                tree,
+                (lambda k=key: self._on_watch_drag_start(k)),
+                (lambda order, iids, k=key: self._on_watch_drag_drop(k, order, iids)))
+            self.watch_trees[key] = tree
+        self._select_watch_page(self.watch_page or "all")
 
         self.status_var = tk.StringVar(value="加载中...")
         ttk.Label(self.tab_watch, textvariable=self.status_var, anchor="w",
                   padding=(8, 4)).pack(fill="x")
+
 
     def _start_worker(self):
         threading.Thread(target=self._worker, daemon=True).start()
@@ -4333,18 +4397,88 @@ class StockMonitorApp:
                           f" · 加密 {len(crypto_quotes)}"}
 
     def _poll(self):
+        dirty = False
         try:
             while True:
                 res = self._queue.get_nowait()
-                self.stock_results = res.get("stocks", {})
+                stocks = res.get("stocks", {})
+                # 新增自选还没被本轮主循环带回时, 用即时抓取结果顶住, 避免闪回「获取失败」
+                if self._added_quotes:
+                    with self._lock:
+                        wl = set(self.watchlist)
+                    stocks = dict(stocks)
+                    for sym, ent in list(self._added_quotes.items()):
+                        if sym not in wl:
+                            self._added_quotes.pop(sym, None)
+                        elif stocks.get(sym) and stocks[sym][0]:
+                            self._added_quotes.pop(sym, None)
+                        else:
+                            stocks[sym] = ent
+                self.stock_results = stocks
                 self.index_results = res.get("indexes", {})
                 self.last_update = res.get("ts", "")
                 self.quote_source = res.get("source", self.quote_source)
                 self._render_indexes()
-                self._render_table()
+                dirty = True
         except queue.Empty:
             pass
+        # 新增自选立即抓取的行情: 先合并这一只, 下一轮全量刷新(1 秒内)接管
+        try:
+            while True:
+                sym, q = self._add_queue.get_nowait()
+                self._add_inflight.discard(sym)
+                dirty = True
+                if not q:
+                    continue
+                c = classify_symbol(sym)
+                mkt = c[2] if c else ""
+                old = self.stock_results.get(sym)
+                d = dict(old[0]) if old and old[0] else {}
+                d.update(q)
+                ent = (d, mkt or (old[1] if old else ""))
+                self.stock_results = dict(self.stock_results)
+                self.stock_results[sym] = ent
+                self._added_quotes[sym] = ent
+        except queue.Empty:
+            pass
+        if dirty:
+            self._render_table()
         self.root.after(300, self._poll)
+
+    def _fetch_one_quote(self, sym):
+        """解析单个代码并用与主刷新相同的源链抓取一次行情(新增自选时立即显示股价)。"""
+        c = classify_symbol(sym)
+        if not c:
+            return None
+        tcode, _disp, mkt = c
+        try:
+            if mkt == "cr":
+                q, _src = fetch_crypto_quotes([sym])
+                if q.get(sym):
+                    # 同步进加密快照, 1 秒主循环无需等 TTL 就能带上这只
+                    m = dict(_CRYPTO_SNAP.get("map") or {})
+                    m[sym] = q[sym]
+                    _CRYPTO_SNAP["map"] = m
+                return q.get(sym)
+            q, _src = fetch_quotes_auto([(sym, sina_code(sym), tcode)])
+            return q.get(sym)
+        except Exception as e:
+            _LOG.debug("单只行情抓取失败 %s: %s", sym, e)
+            return None
+
+    def _prefetch_added(self, syms):
+        """新增自选后立刻并发抓行情, 结果入队由 _poll 合并进表格。"""
+        for sym in syms:
+            with self._lock:
+                if sym not in self.watchlist or sym in self._add_inflight:
+                    continue
+                self._add_inflight.add(sym)
+
+            def work(s=sym):
+                q = self._fetch_one_quote(s)
+                self._add_queue.put((s, q))
+
+            threading.Thread(target=work, daemon=True).start()
 
     def _render_indexes(self):
         up, down = self._up_color()
@@ -4362,8 +4496,6 @@ class StockMonitorApp:
             lbl.configure(foreground=color)
 
     def _render_table(self):
-        up, down = self._up_color()
-
         def lhb_cell(d):
             v = d.get("lhb_net")
             if v is None:
@@ -4375,19 +4507,23 @@ class StockMonitorApp:
             return txt
 
         with self._lock:
-            syms = list(self.watchlist)
-        if self.watch_sort_col:
-            syms = self._sorted_watch(syms)
-        order, values, tags = [], {}, {}
-        for sym in syms:
+            all_syms = list(self.watchlist)
+        groups = {k: [] for k, _ in WATCH_PAGES}
+        groups["all"] = all_syms
+        for sym in all_syms:
+            groups.setdefault(watch_market_key(sym), []).append(sym)
+
+        values, tags = {}, {}
+        for sym in all_syms:
             entry = self.stock_results.get(sym)
             c = classify_symbol(sym)
             mkt = c[2] if c else ""
             if not entry or entry[0] is None:
-                order.append(sym)
+                pending = sym in self._add_inflight
                 values[sym] = (
                     MARKET_LABEL.get(mkt, "?"), sym, "--", "--", "--", "--", "--",
-                    "--", "--", "--", "--", "--", "--", "--", "--", "--", "--", "获取失败")
+                    "--", "--", "--", "--", "--", "--", "--", "--", "--", "--",
+                    "加载中…" if pending else "获取失败")
                 tags[sym] = "flat"
                 continue
             d, _ = entry
@@ -4401,7 +4537,6 @@ class StockMonitorApp:
                 sf = lambda v: "--" if v is None else f"{v:+.3f}"
             else:
                 pf, sf = fmt_price, fmt_signed
-            order.append(sym)
             tags[sym] = tag
             values[sym] = (
                 "ETF/LOF" if etf else MARKET_LABEL.get(mkt, "?"),
@@ -4424,35 +4559,84 @@ class StockMonitorApp:
                 d.get("time") or "",
             )
 
-        # 原地更新: 1 秒刷新不整表重建, 保持滚动位置与选中行
+        # 每个市场页各自原地更新: 1 秒刷新不整表重建, 保持滚动位置、选中行与拖动态
+        for key, _label in WATCH_PAGES:
+            self._render_watch_page(key, groups.get(key, []), values, tags)
+        # 页面标签上的数量
+        for key, label in WATCH_PAGES:
+            n_k = len(groups.get(key, ()))
+            if self.watch_page_counts.get(key) != n_k:
+                self.watch_page_counts[key] = n_k
+                lbl = self.watch_page_tabs.get(key)
+                if lbl is not None:
+                    lbl.configure(text=f"  {label} {n_k}  ")
+
+        n = len(all_syms)
+        ok = len(self.stock_results)
+        src = self.quote_source or "新浪/腾讯自动"
+        mix = " · ".join(f"{label} {len(groups.get(key, ()))}"
+                         for key, label in WATCH_PAGES[1:])
+        self.status_var.set(
+            f"数据源: {src} (延时) · 最后刷新 {self.last_update} · 共 {n} 只 ({mix}) · 正常 {ok} · "
+            f"双击行打开详情页 · 拖动行可调整顺序"
+        )
+
+    def _render_watch_page(self, key, syms, values, tags):
+        """把某市场页的数据原地更新到对应的 Treeview。"""
+        tree = self.watch_trees.get(key)
+        if tree is None:
+            return
+        order = list(syms)
+        st = self.watch_sort.get(key)
+        if st:
+            order = self._sorted_watch(order, st[0], st[1])
         cur = {}
-        for iid in self.tree.get_children(""):
-            row = self.tree.item(iid, "values")
+        for iid in tree.get_children(""):
+            row = tree.item(iid, "values")
             if row and len(row) > 1:
                 cur[str(row[1])] = iid
         for sym, iid in list(cur.items()):
             if sym not in values:
-                self.tree.delete(iid)
+                tree.delete(iid)
                 cur.pop(sym, None)
+        _wst = self._drag_states.get(tree)
+        drag_iid = _wst.get("iid") if (_wst and _wst.get("moved")) else None
+        dragging = bool(drag_iid)
         for sym in order:
             iid = cur.get(sym)
             if iid:
-                self.tree.item(iid, values=values[sym], tags=(tags[sym],))
+                t = (tags[sym], "dragrow") if (dragging and iid == drag_iid) else (tags[sym],)
+                tree.item(iid, values=values[sym], tags=t)
             else:
-                cur[sym] = self.tree.insert("", "end", values=values[sym],
-                                            tags=(tags[sym],))
+                cur[sym] = tree.insert("", "end", values=values[sym], tags=(tags[sym],))
         desired = [cur[s] for s in order]
-        if list(self.tree.get_children("")) != desired:
+        if not dragging and list(tree.get_children("")) != desired:
             for idx, iid in enumerate(desired):
-                self.tree.move(iid, "", idx)
+                tree.move(iid, "", idx)
 
-        n = len(order)
-        ok = len(self.stock_results)
-        src = self.quote_source or "新浪/腾讯自动"
-        self.status_var.set(
-            f"数据源: {src} (延时) · 最后刷新 {self.last_update} · 共 {n} 只 · 正常 {ok} · "
-            f"双击行打开详情页"
-        )
+    # ---------------- 自选股分市场页面 ----------------
+    def _select_watch_page(self, key, persist=False):
+        """切换自选盯盘的市场页面(全部 / A股 / ETF / 港股 / 美股 / 加密)。"""
+        if key not in self.watch_trees:
+            key = "all"
+        changed = (key != self.watch_page)
+        self.watch_page = key
+        for k, lbl in getattr(self, "watch_page_tabs", {}).items():
+            try:
+                lbl.configure(style="PageTabOn.TLabel" if k == key else "PageTab.TLabel")
+            except tk.TclError:
+                pass
+        for k, tf in getattr(self, "watch_tree_frames", {}).items():
+            try:
+                if k == key:
+                    tf.pack(fill="both", expand=True)
+                else:
+                    tf.pack_forget()
+            except tk.TclError:
+                pass
+        self.tree = self.watch_trees.get(key) or self.watch_trees["all"]
+        if persist and changed:
+            self._save_config()
 
     # ---------------- 自选股交互 ----------------
     def _add_symbols(self):
@@ -4471,22 +4655,34 @@ class StockMonitorApp:
                     added.append(disp)
         self.add_var.set("")
         if added:
+            # 当前在某个市场页且新增股票不在本页时, 切到对应市场页(多市场则切到全部), 保证新行可见
+            pages_added = {watch_market_key(s) for s in added}
+            if (self.watch_page != "all" and not pages_added <= {self.watch_page}):
+                self._select_watch_page(
+                    next(iter(pages_added)) if len(pages_added) == 1 else "all")
             self._save_config()
+            # 立即抓取新增标的的行情并先显示出来(不等下一轮全量刷新)
+            self._prefetch_added(added)
+            self._render_table()
             self._refresh_event.set()
         else:
             messagebox.showinfo("提示", "未添加新代码(可能已存在或格式不对)。\n"
                                 "示例: AAPL / 600519 / 00700 / sh600519")
 
     def _remove_selected(self):
-        sel = self.tree.selection()
+        tree = self.tree
+        sel = tree.selection()
         if not sel:
             return
         for item in sel:
-            code = self.tree.item(item, "values")[1]
+            code = tree.item(item, "values")[1]
+            self._added_quotes.pop(code, None)
+            self._add_inflight.discard(code)
             with self._lock:
                 if code in self.watchlist:
                     self.watchlist.remove(code)
         self._save_config()
+        self._render_table()
         self._refresh_event.set()
 
     def _refresh_now(self):
@@ -4507,11 +4703,14 @@ class StockMonitorApp:
         self._render_indexes()
         self._render_table()
 
-    def _open_detail(self, _event):
-        sel = self.tree.selection()
+    def _open_detail(self, event=None):
+        tree = getattr(event, "widget", None)
+        if not isinstance(tree, ttk.Treeview):
+            tree = self.tree
+        sel = tree.selection()
         if not sel:
             return
-        code = self.tree.item(sel[0], "values")[1]
+        code = tree.item(sel[0], "values")[1]
         c = classify_symbol(code)
         if not c:
             return
@@ -5072,14 +5271,15 @@ class StockMonitorApp:
                 break
         webbrowser.open(f"https://gu.qq.com/{sym}" if sym else f"https://gu.qq.com/{code}")
 
-    # ---------------- 排序(自选盯盘表头) ----------------
-    def _sort_watch(self, col):
-        if self.watch_sort_col == col:
-            self.watch_sort_desc = not self.watch_sort_desc
+    # ---------------- 排序(自选盯盘表头, 每个市场页各自记录) ----------------
+    def _sort_watch(self, col, page=None):
+        page = page or self.watch_page
+        cur = self.watch_sort.get(page)
+        if cur and cur[0] == col:
+            self.watch_sort[page] = (col, not cur[1])
         else:
-            self.watch_sort_col = col
-            self.watch_sort_desc = False
-        self._update_watch_headings()
+            self.watch_sort[page] = (col, False)
+        self._update_watch_headings(page)
         self._render_table()
 
     def _watch_sort_value(self, sym, col):
@@ -5107,22 +5307,272 @@ class StockMonitorApp:
             return d.get("time") or None
         return None
 
-    def _sorted_watch(self, syms):
-        col = self.watch_sort_col
-        desc = self.watch_sort_desc
+    def _sorted_watch(self, syms, col=None, desc=None):
+        if col is None:
+            st = self.watch_sort.get(self.watch_page)
+            if not st:
+                return list(syms)
+            col, desc = st
         vals = {s: self._watch_sort_value(s, col) for s in syms}
         present = [(s, vals[s]) for s in syms if vals[s] is not None]
         missing = [s for s in syms if vals[s] is None]
         present.sort(key=lambda t: t[1], reverse=desc)
         return [s for s, _v in present] + missing
 
-    def _update_watch_headings(self):
-        for c in self.watch_cols:
-            base = self.watch_headers[c]
-            if c == self.watch_sort_col:
-                self.tree.heading(c, text=base + (" ▼" if self.watch_sort_desc else " ▲"))
+    def _update_watch_headings(self, page=None):
+        keys = [page] if page else list(getattr(self, "watch_trees", {}))
+        for k in keys:
+            tree = self.watch_trees.get(k)
+            if tree is None:
+                continue
+            st = self.watch_sort.get(k)
+            col, desc = st if st else (None, False)
+            for c in self.watch_cols:
+                base = self.watch_headers[c]
+                if c == col:
+                    tree.heading(c, text=base + (" ▼" if desc else " ▲"))
+                else:
+                    tree.heading(c, text=base)
+
+    # ---------------- 表格行拖动排序(自选盯盘 / 因子筛选结果) ----------------
+    def _bind_tree_drag(self, tree, on_start, on_drop, key_idx=1):
+        """让 Treeview 支持按住行上下拖动重排。
+        on_start(): 拖动真正开始(超过阈值)时回调, 可在此取消列排序等;
+        on_drop(order, iids): 松手时回调, order 为表格当前从上到下的 key 列表(第 key_idx 列),
+        iids 为当前从上到下的行 iid 列表。
+        多选、双击、表头点击/分隔线拖动、右键菜单均不受影响。
+        """
+        self._drag_states[tree] = {"tree": tree, "iid": None, "moved": False, "y0": 0,
+                                   "job": None, "key_idx": key_idx,
+                                   "on_start": on_start, "on_drop": on_drop}
+        tree.bind("<ButtonPress-1>", self._drag_press, add="+")
+        tree.bind("<B1-Motion>", self._drag_motion, add="+")
+        tree.bind("<ButtonRelease-1>", self._drag_release, add="+")
+
+    def _drag_state(self, widget):
+        try:
+            return self._drag_states.get(widget)
+        except (TypeError, AttributeError):
+            return None
+
+    def _drag_cancel_job(self, st):
+        job = st.get("job")
+        if job is not None:
+            st["job"] = None
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+
+    def _drag_press(self, event):
+        st = self._drag_state(event.widget)
+        if st is None:
+            return None
+        self._drag_cancel_job(st)
+        st["iid"] = None
+        st["moved"] = False
+        tree = st["tree"]
+        try:
+            region = tree.identify_region(event.x, event.y)
+        except tk.TclError:
+            return None
+        if region not in ("cell", "tree"):
+            return None
+        iid = tree.identify_row(event.y)
+        if iid:
+            st["iid"] = iid
+            st["y0"] = event.y
+        return None
+
+    def _drag_motion(self, event):
+        st = self._drag_state(event.widget)
+        if st is None:
+            return None
+        tree = st["tree"]
+        iid = st.get("iid")
+        if not iid:
+            return None
+        if not tree.exists(iid):
+            st["iid"] = None
+            return None
+        if not st["moved"]:
+            if abs(event.y - st.get("y0", 0)) < 5:
+                return None
+            st["moved"] = True
+            if st.get("on_start"):
+                try:
+                    st["on_start"]()
+                except Exception as e:
+                    _LOG.warning("拖动开始回调异常: %s", e)
+            try:
+                tree.configure(cursor="fleur")
+                tree.selection_set(iid)
+                tags = tuple(tree.item(iid, "tags") or ())
+                if "dragrow" not in tags:
+                    tree.item(iid, tags=tags + ("dragrow",))
+            except tk.TclError:
+                pass
+        self._drag_place(st, event.y)
+        h = tree.winfo_height()
+        if event.y < 24 or event.y > h - 24:
+            if st.get("job") is None:
+                st["job"] = self.root.after(70, lambda: self._drag_scroll_tick(st))
+        return "break"
+
+    def _drag_place(self, st, y):
+        tree = st["tree"]
+        iid = st["iid"]
+        if not iid or not tree.exists(iid):
+            return
+        tgt = tree.identify_row(y)
+        if tgt == iid:
+            return
+        if tgt:
+            try:
+                tree.move(iid, "", tree.index(tgt))
+                tree.selection_set(iid)
+            except tk.TclError:
+                pass
+            return
+        # 指针在行间或空白处: 移到最近的可见行
+        best = None
+        for c in tree.get_children(""):
+            bb = tree.bbox(c)
+            if not bb:
+                continue
+            d = abs(bb[1] + bb[3] / 2.0 - y)
+            if best is None or d < best[0]:
+                best = (d, c)
+        if best and best[1] != iid:
+            try:
+                tree.move(iid, "", tree.index(best[1]))
+                tree.selection_set(iid)
+            except tk.TclError:
+                pass
+
+    def _drag_scroll_tick(self, st):
+        st["job"] = None
+        tree = st.get("tree")
+        iid = st.get("iid")
+        if tree is None or not iid or not st.get("moved"):
+            return
+        try:
+            y = tree.winfo_pointery() - tree.winfo_rooty()
+            h = tree.winfo_height()
+        except tk.TclError:
+            return
+        if y < 24:
+            tree.yview_scroll(-1, "units")
+        elif y > h - 24:
+            tree.yview_scroll(1, "units")
+        else:
+            return
+        self._drag_place(st, max(1, min(h - 1, y)))
+        st["job"] = self.root.after(70, lambda: self._drag_scroll_tick(st))
+
+    def _drag_release(self, event):
+        st = self._drag_state(event.widget)
+        if st is None:
+            return None
+        iid = st.get("iid")
+        moved = st.get("moved")
+        st["iid"] = None
+        st["moved"] = False
+        self._drag_cancel_job(st)
+        if not moved or not iid:
+            return None
+        tree = st["tree"]
+        try:
+            tree.configure(cursor="")
+            if tree.exists(iid):
+                tree.item(iid, tags=tuple(t for t in (tree.item(iid, "tags") or ())
+                                          if t != "dragrow"))
+        except tk.TclError:
+            pass
+        iids = list(tree.get_children(""))
+        order = []
+        for r in iids:
+            vals = tree.item(r, "values")
+            if vals and len(vals) > st["key_idx"]:
+                order.append(str(vals[st["key_idx"]]))
+        if st.get("on_drop"):
+            try:
+                st["on_drop"](order, iids)
+            except Exception as e:
+                _LOG.warning("拖动排序回调异常: %s", e)
+        return "break"
+
+    def _apply_watch_order(self, page, order):
+        """把某市场页的显示顺序合并回完整自选列表: 只重排该市场股票占用的槽位, 其它市场位置不变。"""
+        if not order:
+            return False
+        with self._lock:
+            wl = list(self.watchlist)
+            if page == "all":
+                known = set(order)
+                new = [s for s in order if s in wl] + [s for s in wl if s not in known]
             else:
-                self.tree.heading(c, text=base)
+                slots = [i for i, s in enumerate(wl) if watch_market_key(s) == page]
+                if not slots:
+                    return False
+                members = {wl[i] for i in slots}
+                seq = [s for s in order if s in members]
+                used = set(seq)
+                seq += [wl[i] for i in slots if wl[i] not in used]
+                new = list(wl)
+                for i, s in zip(slots, seq):
+                    new[i] = s
+            if new != wl:
+                self.watchlist = new
+                return True
+        return False
+
+    def _on_watch_drag_start(self, page="all"):
+        # 拖动会退出该页表头排序: 先把当前显示顺序定为该市场股票在自选列表中的顺序
+        tree = self.watch_trees.get(page)
+        if tree is None:
+            return
+        order = []
+        for r in tree.get_children(""):
+            vals = tree.item(r, "values")
+            if vals and len(vals) > 1:
+                order.append(str(vals[1]))
+        changed = self._apply_watch_order(page, order)
+        if self.watch_sort.pop(page, None) is not None:
+            self._update_watch_headings(page)
+        if changed:
+            # 排序视图被定为手工顺序时立即持久化, 即使随后没有移动到新位置
+            self._save_config()
+
+    def _on_watch_drag_drop(self, page, order, _iids=None):
+        changed = self._apply_watch_order(page, order)
+        if changed:
+            self._save_config()
+        self._render_table()
+
+    def _on_factor_drag_start(self):
+        if self.factor_sort_col:
+            self.factor_sort_col = None
+            self._update_factor_result_headings()
+
+    def _on_factor_drag_drop(self, _order, iids=None):
+        if not self.factor_rows or not iids:
+            return
+        shown = []
+        for k in iids:
+            k = str(k)
+            if k.startswith("f") and k[1:].isdigit():
+                i = int(k[1:])
+                if 0 <= i < len(self.factor_rows) and i not in shown:
+                    shown.append(i)
+        if not shown:
+            return
+        seen = set(shown)
+        self.factor_rows = [self.factor_rows[i] for i in shown] + \
+                           [r for i, r in enumerate(self.factor_rows) if i not in seen]
+        self.factor_sort_col = None
+        self._update_factor_result_headings()
+        self._render_factor_results()
 
     # ---------------- 右键菜单: 复制代码 / 公告消息 ----------------
     def _copy_code(self, code):
@@ -5154,11 +5604,12 @@ class StockMonitorApp:
             menu.grab_release()
 
     def _on_watch_right_click(self, event):
-        row = self.tree.identify_row(event.y)
+        tree = event.widget if isinstance(event.widget, ttk.Treeview) else self.tree
+        row = tree.identify_row(event.y)
         if not row:
             return
-        self.tree.selection_set(row)
-        code = self.tree.item(row, "values")[1]
+        tree.selection_set(row)
+        code = tree.item(row, "values")[1]
         self._show_context_menu(event, code)
 
     def _on_screen_right_click(self, event):
@@ -5888,6 +6339,10 @@ class StockMonitorApp:
         self.factor_tree.tag_configure("adv_avoid", background="#2B1C1E")
         self.factor_tree.bind("<Double-1>", self._open_factor_detail)
         self.factor_tree.bind("<Button-3>", self._on_factor_right_click)
+        self.factor_tree.tag_configure("dragrow", background=BG_HOVER)
+        # 拖动行手动调整因子结果顺序(本次结果内有效, 重新排序/重新运行后恢复)
+        self._bind_tree_drag(self.factor_tree, self._on_factor_drag_start,
+                             self._on_factor_drag_drop)
         paned.add(rf, weight=3)
         self._factor_market_changed()
 
@@ -6591,6 +7046,8 @@ class StockMonitorApp:
         adv_tag = {"强候选": "adv_strong", "候选": "adv_buy",
                    "谨慎候选": "adv_caution", "回避": "adv_avoid",
                    "数据不足": "adv_avoid"}
+        # iid 用行在 self.factor_rows 中的下标, 便于拖动排序后写回顺序
+        id_to_idx = {id(r): i for i, r in enumerate(self.factor_rows)}
         for r in rows[:self._factor_show_n()]:
             score = r.get("score")
             pct = r.get("pct")
@@ -6628,7 +7085,8 @@ class StockMonitorApp:
                 r.get("concepts_text") or "…",
                 r.get("asof") or "—",
             )
-            self.factor_tree.insert("", "end", values=vals, tags=tags)
+            self.factor_tree.insert("", "end", iid=f"f{id_to_idx.get(id(r), -1)}",
+                                    values=vals, tags=tags)
 
     def _export_factor_csv(self):
         rows = getattr(self, "factor_rows", [])
