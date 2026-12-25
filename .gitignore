@@ -1,0 +1,16 @@
+# Python 编译缓存（运行时自动生成）
+__pycache__/
+*.pyc
+
+# 运行日志（只写本地文件，不纳入版本同步）
+*.log
+
+# SQLite WAL 临时文件（打开数据库时自动重建；主库 fina_cache.db 仍纳入同步）
+fina_cache.db-wal
+fina_cache.db-shm
+
+# 配置备份（保存配置时自动生成，含问财 cookie，绝不上传）
+stock_monitor_config.json.bak
+
+# 导出给大模型的因子 prompt（本地分析用）
+llm_factor_prompt_*.txt

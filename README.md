@@ -203,6 +203,13 @@ python stock_monitor.py
 - `industry_cache.json` —— 行业磁盘缓存（加速重复查询）
 - `kline_cache.json` —— 昨日指标磁盘缓存（当日有效，跨重启免重抓）
 
+> **多台机器 / 新电脑拉取**：仓库中已同步 `stock_monitor_config.json`（自选股列表与全部设置）、
+> `fina_cache.db`（日K/资金流/龙虎榜/估值/昨日指标缓存）以及行业、概念、风格缓存，
+> 新机器 `git clone` / `git pull` 后直接 `python stock_monitor.py` 即可看到同一份自选，并带缓存启动数据池。
+> 问财 cookie 属于敏感信息**不同步**（配置里该字段为空），需要在新机器的「问财选股」页重新粘贴；
+> `__pycache__`、`*.log`、`fina_cache.db-wal/-shm`、`stock_monitor_config.json.bak`、`llm_factor_prompt_*.txt`
+> 都是本地运行时文件，已写入 `.gitignore`，不随仓库同步。
+
 ---
 
 ## 使用说明
@@ -762,5 +769,6 @@ D:\1\fina
 ├── stock_monitor.log         # 运行错误日志（自动生成）
 ├── binance.log               # 币安操作日志（2MB 轮转，界面不展示）
 ├── binance_trades.jsonl      # 币安预检/下单日志（自动生成）
+├── .gitignore                # 忽略运行时临时文件（pyc/日志/WAL/配置备份/问财 cookie 备份）
 └── README.md                 # 本文档
 ```
