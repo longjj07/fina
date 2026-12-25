@@ -13,7 +13,7 @@ A股 / 港股 / 美股 桌面看盘 + A股选股器 (零依赖: Python 标准库
   - 分笔成交:      腾讯(A股) / 东财(港美股) / Binance(加密) / Yahoo 1分钟分时
   - 综合评估:      基本面(腾讯估值字段) + 24h消息面 + K线技术面 + 买入区间
   - 因子选股:      factor_engine.py (个股/ETF/加密货币, RankIC/ICIR + 次日标注)
-  - 问财选股:      同花顺 iwencai 自然语言筛选 (可选依赖 pywencai + Node.js + 登录cookie)
+  - 问财选股:      同花顺 iwencai 自然语言筛选 (纯标准库直连新版网页接口, 需浏览器登录cookie)
 均为免费、免密钥、大陆可直连。行情为延时行情(美股/港股约15分钟, A股盘中约3秒), 仅供监控参考,
 不构成任何投资建议。
 
@@ -22,7 +22,6 @@ A股 / 港股 / 美股 桌面看盘 + A股选股器 (零依赖: Python 标准库
 
 import calendar
 import csv
-import importlib.util
 import json
 import logging
 import logging.handlers
@@ -36,11 +35,13 @@ import threading
 import time
 import urllib.request
 import urllib.parse
+import urllib.error
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import tkinter.font as tkfont
 
 try:
     import factor_engine
@@ -76,16 +77,51 @@ def wencai_cookie_path():
                         "wencai_cookie.local")
 
 
+def clean_wencai_cookie(cookie):
+    """去掉首尾空白/引号(浏览器控制台复制的字符串常带外层引号或末尾省略号)。"""
+    s = (cookie or "").strip()
+    for _ in range(2):
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+            s = s[1:-1].strip()
+        elif s[:1] in ("'", '"'):
+            s = s[1:].strip()
+        elif s[-1:] in ("'", '"'):
+            s = s[:-1].strip()
+    return s
+
+
+_WENCAI_COOKIE_KEYS = ("user", "userid", "ticket", "utk", "sess_tk", "THSSESSID")
+
+
+def wencai_cookie_problem(cookie):
+    """检查 cookie 是否像一份完整的问财登录态; 返回问题描述, 空串表示通过。"""
+    s = clean_wencai_cookie(cookie)
+    if not s:
+        return "Cookie 为空"
+    if "…" in s or s.endswith("..."):
+        return f"Cookie 被截断(含省略号 …, 当前仅 {len(s)} 字符)"
+    names = set()
+    for seg in s.split(";"):
+        if "=" in seg:
+            names.add(seg.split("=", 1)[0].strip())
+    missing = [k for k in _WENCAI_COOKIE_KEYS if k not in names]
+    if missing:
+        return f"Cookie 不完整(仅 {len(s)} 字符), 缺少: {', '.join(missing)}"
+    if len(s) < 500:
+        return f"Cookie 过短(仅 {len(s)} 字符), 很可能只复制了一部分"
+    return ""
+
+
 def load_wencai_cookie():
     try:
         with open(wencai_cookie_path(), "r", encoding="utf-8") as f:
-            return f.read().strip()
+            return clean_wencai_cookie(f.read())
     except Exception:
         return ""
 
 
 def save_wencai_cookie(cookie):
-    cookie = (cookie or "").strip()
+    cookie = clean_wencai_cookie(cookie)
     path = wencai_cookie_path()
     try:
         with open(path, "w", encoding="utf-8") as f:
@@ -3601,50 +3637,93 @@ def fmt_news(r):
 
 
 # ---------------------------------------------------------------------------
-# 问财选股(可选依赖): 同花顺 iwencai 自然语言筛选
+# 问财选股: 同花顺 iwencai 自然语言筛选 (纯标准库直连, 零依赖)
 # ---------------------------------------------------------------------------
-# 依赖: pip install pywencai  +  Node.js(hexin-v token 生成)  +  登录cookie
-# iwencai 接口有同花顺风控(匿名 403 Access Denied), 需要浏览器 cookie:
-#   打开 www.iwencai.com -> F12 -> 控制台执行 document.cookie -> 复制粘贴到问财页输入框
-# 本体保持零依赖: 未安装 pywencai/Node 时问财页仅提示, 其余功能不受影响。
+# 2026 年起同花顺旧接口 /customized/chart/get-robot-data 被 WAF 一律 403
+# (pywencai 0.13.1 仍调旧接口, 已不可用); 这里直连新版网页接口(表单 POST),
+# 只需浏览器登录 cookie(匿名请求 403):
+#   打开 www.iwencai.com -> F12 -> 控制台执行 copy(document.cookie) -> 粘贴到问财页 Cookie 框
 # ---------------------------------------------------------------------------
 
-_PYWENCAI_MOD = None
-_PYWENCAI_PATCHED = False
+_WENCAI_URL = "https://www.iwencai.com/unifiedwap/unified-wap/v2/result/get-robot-data"
+_WENCAI_PAGE_URL = "https://www.iwencai.com/gateway/landing/getdata"
+_WENCAI_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_WENCAI_MAX_ROWS = 300      # 与界面一致: 最多取 3 页(每页 100 条)
+# 结果表固定附带的两列: 每次查询在问题末尾追加「所属同花顺行业、所属概念」(用户已写过的
+# 不重复追加)。问财把这两个词识别为展示字段, 只多返回对应两列数据, 不改变筛选条件与条数;
+# 预设与输入框里显示的仍是用户自己的条件, 不显示追加部分
+_WENCAI_EXTRA_FIELDS = ("所属同花顺行业", "所属概念")
 
 
-def _patch_pywencai_headers():
-    """补齐 Origin/Referer 并固定浏览器 UA。
-    iwencai 网关校验这些头, 缺失会被 WAF 直接 403(2026 年起, pywencai 官方未适配);
-    cookie 须含完整登录态(sess_tk/ticket/utk 等), 只带部分字段会报「未登陆」。"""
-    global _PYWENCAI_PATCHED
-    if _PYWENCAI_PATCHED:
-        return
-    # pywencai 通过 Node 生成 token; 屏蔽 Node 的 punycode 弃用警告
-    os.environ.setdefault("NODE_OPTIONS", "--no-deprecation")
-    import pywencai.wencai as _wc_mod
-    _orig = _wc_mod.headers
-
-    def patched(cookie=None, user_agent=None):
-        h = _orig(cookie, user_agent)
-        h["User-Agent"] = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                           "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-        h["Origin"] = "https://www.iwencai.com"
-        h["Referer"] = "https://www.iwencai.com/"
-        h["Accept"] = "application/json"
-        return h
-
-    _wc_mod.headers = patched
-    _PYWENCAI_PATCHED = True
+def _wencai_question(query):
+    """把用户输入的问题补上行业/概念展示字段后发给问财(界面/预设里看到的仍是原条件)。"""
+    q = (query or "").strip()
+    if not q:
+        return q
+    add = [f for f in _WENCAI_EXTRA_FIELDS if f not in q]
+    if not add:
+        return q
+    return q.rstrip("。？?！!；;，,") + "，" + "，".join(add)
 
 
-def _wencai_ready():
-    """(可用, 原因)。pywencai 与 Node.js 均在时可用。"""
-    if importlib.util.find_spec("pywencai") is None:
-        return False, "未安装 pywencai (pip install pywencai)"
-    if shutil.which("node") is None:
-        return False, "未安装 Node.js (生成 hexin-v token 需要)"
-    return True, ""
+def _wencai_post(url, fields, cookie, timeout=20):
+    """表单 POST 到 iwencai(国内直连, 不走系统代理); 返回解析后的 JSON dict。"""
+    global _DIRECT_OPENER
+    body = urllib.parse.urlencode(fields).encode("utf-8")
+    headers = {
+        "User-Agent": _WENCAI_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Origin": "https://www.iwencai.com",
+        "Referer": "https://www.iwencai.com/",
+        "Cookie": cookie,
+    }
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    if _DIRECT_OPENER is None:
+        _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with _DIRECT_OPENER.open(req, timeout=timeout) as r:
+        raw = r.read()
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise RuntimeError("问财返回非 JSON 内容(可能被风控拦截/限流) · 请稍后再试")
+
+
+def _wencai_parse_table(comp):
+    """新股表格组件(xuangu_tableV1) -> (cols, rows)。数值列(DOUBLE等)的字符串值转 float。"""
+    dd = comp.get("data") if isinstance(comp, dict) else None
+    if not isinstance(dd, dict):
+        return [], []
+    keys, num = [], []
+    for c in dd.get("columns") or []:
+        if isinstance(c, dict):
+            keys.append(str(c.get("key") or c.get("index_name") or ""))
+            num.append(str(c.get("type") or "STR").upper() in ("DOUBLE", "FLOAT", "LONG", "INT", "INTEGER"))
+        else:
+            keys.append(str(c))
+            num.append(False)
+    rows = []
+    for rr in dd.get("datas") or []:
+        if isinstance(rr, dict):
+            vals = [rr.get(k) for k in keys]
+        elif isinstance(rr, (list, tuple)):
+            vals = list(rr)[:len(keys)]
+        else:
+            continue
+        out = []
+        for v, isnum in zip(vals, num):
+            if isnum and isinstance(v, str):
+                s = v.replace(",", "").strip()
+                if s not in ("", "-", "--"):
+                    try:
+                        v = float(s)
+                    except ValueError:
+                        pass
+            out.append(_wc_cell(v))
+        rows.append(out)
+    return keys, rows
 
 
 def _wc_cell(v):
@@ -3689,32 +3768,132 @@ def _wc_disp(v):
     return str(v)
 
 
+def _wencai_find_table(payload):
+    """从响应里找出表格组件: 返回 (comp, text_answer)。兼容两种结构:
+    首查 v2/result/get-robot-data: data.answer[].txt[].content.components[]
+    翻页 gateway/landing/getdata: answer.components[]"""
+    text_answer = ""
+    if not isinstance(payload, dict):
+        return None, text_answer
+    comps = []
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    ans_raw = payload.get("answer")
+    ans_val = ans_raw if isinstance(ans_raw, (list, dict)) else data.get("answer")
+    if isinstance(ans_val, dict):
+        comps = [c for c in (ans_val.get("components") or []) if isinstance(c, dict)]
+    elif isinstance(ans_val, list):
+        for a in ans_val:
+            if not isinstance(a, dict):
+                continue
+            if not text_answer and isinstance(a.get("text_answer"), str):
+                text_answer = a["text_answer"].strip()
+            for t in a.get("txt") or []:
+                content = t.get("content") if isinstance(t, dict) else None
+                if isinstance(content, dict):
+                    comps += [c for c in (content.get("components") or []) if isinstance(c, dict)]
+    for c in comps:
+        d = c.get("data")
+        if isinstance(d, dict) and isinstance(d.get("columns"), list) and isinstance(d.get("datas"), list):
+            return c, text_answer
+    return None, text_answer
+
+
+def _wencai_rows_map(comp):
+    """组件 rows(按列对齐的 list) + 总条数(meta.extra.row_count)。"""
+    cols, rows = _wencai_parse_table(comp)
+    meta = comp.get("data", {}).get("meta") if isinstance(comp.get("data"), dict) else None
+    total = None
+    if isinstance(meta, dict):
+        extra = meta.get("extra") if isinstance(meta.get("extra"), dict) else {}
+        for k in ("row_count", "code_count"):
+            try:
+                if extra.get(k) is not None:
+                    total = int(extra[k])
+                    break
+            except (TypeError, ValueError):
+                pass
+    return cols, rows, total
+
+
 def wencai_query(query, cookie=""):
     """执行问财自然语言查询, 返回 (cols, rows)。cols=list[str], rows=list[list]。
-    失败抛 RuntimeError(中文原因)。应在后台线程调用(阻塞网络, 首次加载 pandas 较慢)。"""
-    global _PYWENCAI_MOD
-    ok, why = _wencai_ready()
-    if not ok:
-        raise RuntimeError(why)
-    if _PYWENCAI_MOD is None:
-        import pywencai
-        _PYWENCAI_MOD = pywencai
-    _patch_pywencai_headers()
-    kw = {"query": query, "log": False}
-    if cookie.strip():
-        kw["cookie"] = cookie.strip()
+    失败抛 RuntimeError(中文原因)。应在后台线程调用(阻塞网络)。"""
+    cookie = clean_wencai_cookie(cookie)
+    if not cookie:
+        raise RuntimeError("未填写问财 Cookie: 浏览器打开 www.iwencai.com 登录后 → F12 → 控制台执行 "
+                           "copy(document.cookie) → 粘贴到上方 Cookie 输入框, 再点「查询」")
+    _prob = wencai_cookie_problem(cookie)
+    if _prob:
+        raise RuntimeError(f"{_prob} · 请重新从浏览器复制完整 document.cookie(控制台执行 copy(document.cookie) "
+                           f"整串复制, 不要手动选取屏幕上的部分文本)")
+    fields = {
+        "add_info": "{\"urp\":{\"scene\":1,\"company\":1,\"business\":1},\"contentType\":\"json\",\"searchInfo\":true}",
+        "perpage": "100",
+        "page": "1",
+        "source": "Ths_iwencai_Xuangu",
+        "log_info": "{\"input_type\":\"click\"}",
+        "version": "2.0",
+        "secondary_intent": "stock",
+        "question": _wencai_question(query),
+    }
     try:
-        df = _PYWENCAI_MOD.get(**kw)
+        payload = _wencai_post(_WENCAI_URL, fields, cookie)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError(f"问财拒绝访问(HTTP {e.code}): Cookie 无效/过期, 或被同花顺限流 · "
+                               f"稍等 1~2 分钟再试; 仍不行就重新登录 www.iwencai.com 复制完整 document.cookie")
+        raise RuntimeError(f"问财请求失败(HTTP {e.code}) · 请稍后再试")
+    except RuntimeError:
+        raise               # _wencai_post 的「非 JSON」提示原样抛出
     except Exception as e:
-        # pywencai 内部重试 10 次失败后返回 None -> AttributeError; 被 403/401 拦截时即此表现
-        raise RuntimeError(f"问财查询失败({type(e).__name__}): cookie 缺失/失效会报 403/未登陆, "
-                           f"请从浏览器重新复制完整 document.cookie 后再试")
-    if df is None or not hasattr(df, "columns") or len(df) == 0:
+        raise RuntimeError(f"问财请求失败({type(e).__name__}: {str(e)[:120]}) · 请检查网络后重试")
+    if not isinstance(payload, dict):
+        raise RuntimeError("问财返回格式异常(非 JSON 对象) · 可能被风控拦截, 请稍后再试")
+    code = payload.get("status_code")
+    if code not in (0, "0", None):
+        raise RuntimeError(f"问财返回错误({code}): {str(payload.get('status_msg') or '')[:120]}")
+    comp, text_answer = _wencai_find_table(payload)
+    if comp is None:
+        if text_answer:
+            raise RuntimeError(f"问财未返回股票列表: {text_answer[:120]}")
+        raise RuntimeError("问财未返回股票列表(换个条件描述试试, 如「今日涨幅大于4%」)")
+    cols, rows, total = _wencai_rows_map(comp)
+    if not rows:
         raise RuntimeError("问财无匹配结果(换个条件描述试试, 如「今日涨幅大于4%」)")
-    cols = [" / ".join(map(str, c)) if isinstance(c, tuple) else str(c) for c in df.columns]
-    rows = [[_wc_cell(v) for v in row] for row in df.values.tolist()]
-    # 代码/名称列提到最前, 便于阅读与右键操作
-    front = [c for c in ("股票代码", "股票简称") if c in cols]
+    # 翻页: 首查只返回 100 条; 响应里的 footer url 带着继续翻页所需的全部参数
+    footer_url = ""
+    try:
+        cfg = comp.get("config") or {}
+        footer_url = (((cfg.get("other_info") or {}).get("footer_info") or {}).get("url")) or ""
+    except Exception:
+        footer_url = ""
+    seen = {tuple(r) for r in rows}
+    page = 1
+    while (total is None or len(rows) < total) and len(rows) < _WENCAI_MAX_ROWS and footer_url and page < 10:
+        page += 1
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(footer_url).query, keep_blank_values=True)
+            page_fields = {k: v[0] for k, v in qs.items() if v}
+            page_fields["page"] = str(page)
+            page_fields["perpage"] = "100"
+            jj = _wencai_post(_WENCAI_PAGE_URL, page_fields, cookie)
+            if not isinstance(jj, dict) or jj.get("status_code") not in (0, "0", None):
+                break
+            comp2, _ = _wencai_find_table(jj)
+            if comp2 is None:
+                break
+            _c2, rows2, _t2 = _wencai_rows_map(comp2)
+            rows2 = [r for r in rows2 if tuple(r) not in seen]
+            if not rows2:
+                break
+            for r in rows2:
+                seen.add(tuple(r))
+            rows += rows2
+        except Exception:
+            break       # 翻页失败不报错, 保留已取到的行
+    rows = rows[:_WENCAI_MAX_ROWS]
+    # 代码/名称/行业/概念列提到最前, 便于阅读与右键操作
+    front = [c for c in ("股票代码", "股票简称", "所属同花顺行业", "所属行业", "所属概念") if c in cols]
     if front:
         idx = [cols.index(c) for c in front]
         rest = [i for i in range(len(cols)) if i not in idx]
@@ -7752,12 +7931,37 @@ class StockMonitorApp:
             self.feed_status_var.set(f"过滤「{kw}」: 命中 {shown} / {len(self.feed_rows)} 条")
 
     # ================ 问财选股 ================
+    # 预设均为问财自然语言条件, 下拉选择后填入查询框, 点「查询」执行
+    # (行业/概念两列是查询时自动附加的展示字段 _WENCAI_EXTRA_FIELDS, 不写进预设)
     WENCAI_PRESETS = (
+        # 涨幅 / 量比 / 趋势
         "今日涨幅4%到5%，量比大于1.5，换手率大于3%",
         "昨日涨幅1%到4%，今日涨幅4%到5%，今日涨幅大于昨日涨幅",
         "连续上涨3天，换手率大于5%，非ST，市盈率小于50",
         "近5日涨幅大于10%，总市值小于100亿，非科创板，非北交所",
+        # 换手率
+        "换手率大于10%，量比大于2，今日涨幅大于3%，非ST",
+        "换手率3%到8%，今日涨幅2%到5%，量比大于1.5，非ST",
+        "连续3日换手率大于5%，今日涨幅大于3%，非ST",
+        # 主力资金净流入
+        "今日主力资金净流入大于5000万，换手率大于3%，非ST",
+        "今日主力资金净流入大于5000万，今日涨幅小于0，非ST",       # 逆势吸筹(跌但主力净买)
+        "近3日主力资金净流入大于1亿，非ST",
+        "近5日主力资金净流入大于2亿，今日涨幅小于5%，非ST",
+        # 主力资金净流出
+        "今日主力资金净流出大于5000万，非ST",
+        "近3日主力资金净流出大于1亿，非ST",
+        "连续3日主力资金净流出，今日主力资金净流出大于3000万，非ST",
     )
+
+    # 表头显示名(仅改显示文字; 内部列名仍用问财原名, 排序/取值/右键不受影响)
+    _WENCAI_COL_LABEL = {"所属同花顺行业": "公司行业", "所属概念": "板块概念"}
+    _WENCAI_TEXT_COLS = ("股票代码", "股票简称", "所属同花顺行业", "所属行业", "所属概念")
+    # 列宽自适应: 按表头/单元格实测文字宽度算列宽并封顶; 超长文本用 … 截断(悬停看全文),
+    # 某一列文字过长只截断自己, 不会把其他列挤宽或挤到屏幕外
+    _WENCAI_COL_MIN = 64
+    _WENCAI_COL_MAX = 230
+    _WENCAI_LONG_COL_MAX = {"所属同花顺行业": 220, "所属行业": 200, "所属概念": 300}
 
     def _build_wencai_tab(self):
         top = ttk.Frame(self.tab_wencai, padding=(8, 6))
@@ -7769,30 +7973,60 @@ class StockMonitorApp:
         ent.bind("<Return>", lambda e: self._wencai_run())
         self.wencai_btn = ttk.Button(top, text="查询", command=self._wencai_run)
         self.wencai_btn.pack(side="left", padx=4)
-        ttk.Label(top, text="  预设:").pack(side="left")
-        cb = ttk.Combobox(top, width=30, state="readonly", values=self.WENCAI_PRESETS)
-        cb.pack(side="left")
+
+        # 预设单独占一行: 条件描述较长, 下拉框撑满整行才能看全文字
+        pre_row = ttk.Frame(self.tab_wencai, padding=(8, 0))
+        pre_row.pack(fill="x")
+        ttk.Label(pre_row, text="预设:").pack(side="left")
+        cb = ttk.Combobox(pre_row, state="readonly", values=self.WENCAI_PRESETS,
+                          height=min(len(self.WENCAI_PRESETS), 18))
+        cb.pack(side="left", padx=4, fill="x", expand=True)
         cb.bind("<<ComboboxSelected>>", lambda e: self.wencai_query_var.set(cb.get()))
         self.wencai_status_var = tk.StringVar()
-        ttk.Label(top, textvariable=self.wencai_status_var, foreground=FG_MUTED).pack(side="left", padx=8)
 
         top2 = ttk.Frame(self.tab_wencai, padding=(8, 0))
         top2.pack(fill="x")
         ttk.Label(top2, text="Cookie:").pack(side="left")
         self.wencai_cookie_var = tk.StringVar(value=self.wencai_cookie)
         ttk.Entry(top2, textvariable=self.wencai_cookie_var, width=66).pack(side="left", padx=4)
-        ttk.Label(top2, text="浏览器打开 www.iwencai.com → F12 → 控制台执行 document.cookie → 复制粘贴(仅存本地 wencai_cookie.local，不入库)",
+        ttk.Label(top2, text="浏览器打开 www.iwencai.com 登录后 → F12 → 控制台执行 copy(document.cookie) → 在 Cookie 框 Ctrl+V(仅存本地 wencai_cookie.local，不入库)",
                   foreground=FG_MUTED).pack(side="left", padx=4)
+
+        # 状态/报错独占一行: 宽度随窗口变化自动换行, 长报错整段可见(不再被右边缘截断)
+        st_row = ttk.Frame(self.tab_wencai, padding=(8, 2))
+        st_row.pack(fill="x")
+        self.wencai_status_lbl = ttk.Label(st_row, textvariable=self.wencai_status_var,
+                                           foreground=FG_MUTED, anchor="w", justify="left")
+        self.wencai_status_lbl.pack(side="left", fill="x", expand=True)
+        self.wencai_status_lbl.bind("<Configure>", self._wencai_status_wrap)
 
         tf = ttk.Frame(self.tab_wencai, padding=(8, 4))
         tf.pack(fill="both", expand=True)
         self.wctree = ttk.Treeview(tf, columns=(), show="headings")
         vsb = ttk.Scrollbar(tf, orient="vertical", command=self.wctree.yview)
-        self.wctree.configure(yscrollcommand=vsb.set)
-        self.wctree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        hsb = ttk.Scrollbar(tf, orient="horizontal", command=self.wctree.xview)
+        self.wctree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.wctree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
         self.wctree.bind("<Double-1>", self._open_wencai_detail)
         self.wctree.bind("<Button-3>", self._on_wencai_right_click)
+        self.wctree.bind("<Motion>", self._wencai_hover)
+        self.wctree.bind("<Leave>", lambda e: self._wencai_hide_tip())
+        self.wctree.bind("<Button-1>", lambda e: self._wencai_hide_tip(), add="+")
+
+        # 文本宽度测量字体: 与主题里 Treeview 的字体一致(正文 9pt / 表头 9pt 粗体)
+        try:
+            self._wc_font = tkfont.Font(root=self.root, family="Microsoft YaHei", size=9)
+            self._wc_font_h = tkfont.Font(root=self.root, family="Microsoft YaHei",
+                                          size=9, weight="bold")
+        except Exception:
+            self._wc_font = self._wc_font_h = None
+        self._wc_widths = {}
+        self._wc_tip = None
+        self._wc_tip_key = None
 
         self.wencai_cols = []
         self.wencai_rows = []
@@ -7800,13 +8034,27 @@ class StockMonitorApp:
         self._wc_sort_col = None
         self._wc_sort_desc = True
         self._wencai_queue = queue.Queue()
-        ok, why = _wencai_ready()
-        if ok:
-            self.wencai_status_var.set("就绪 · 输入自然语言条件查询 (首次查询加载模块稍慢)")
-        else:
-            self.wencai_status_var.set(f"不可用: {why}")
-            self.wencai_btn.configure(state="disabled")
+        self._set_wencai_status("就绪 · 输入自然语言条件查询 (先在下方 Cookie 框粘贴浏览器登录 Cookie)")
         self.root.after(300, self._wencai_pump)
+
+    def _wencai_status_wrap(self, event=None):
+        """状态/报错标签随宽度自动换行, 保证长报错全文可见。"""
+        try:
+            w = int(getattr(event, "width", 0) or self.wencai_status_lbl.winfo_width()) - 4
+            w = max(240, w)
+            if getattr(self, "_wc_wrap_w", 0) != w:
+                self._wc_wrap_w = w
+                self.wencai_status_lbl.configure(wraplength=w)
+        except Exception:
+            pass
+
+    def _set_wencai_status(self, text, error=False):
+        """设置问财状态栏; error=True 用红色提示。"""
+        self.wencai_status_var.set(text)
+        try:
+            self.wencai_status_lbl.configure(foreground="#F6465D" if error else FG_MUTED)
+        except Exception:
+            pass
 
     def _wencai_run(self):
         if self._wencai_busy:
@@ -7815,12 +8063,19 @@ class StockMonitorApp:
         if not query:
             messagebox.showinfo("提示", "请输入自然语言条件, 如: 今日涨幅大于4%，量比大于1.5")
             return
-        self.wencai_cookie = (self.wencai_cookie_var.get() or "").strip()
+        self.wencai_cookie = clean_wencai_cookie(self.wencai_cookie_var.get())
+        self.wencai_cookie_var.set(self.wencai_cookie)
         self.wencai_last_query = query
         self._save_config()
+        _prob = wencai_cookie_problem(self.wencai_cookie)
+        if _prob:
+            self._set_wencai_status(
+                f"Cookie 有问题: {_prob} · 浏览器登录 www.iwencai.com → F12 → 控制台执行 "
+                f"copy(document.cookie) → 在 Cookie 框 Ctrl+V 粘贴整串后再点「查询」", error=True)
+            return
         self._wencai_busy = True
         self.wencai_btn.configure(state="disabled")
-        self.wencai_status_var.set("查询中... (首次加载模块较慢, 请稍候)")
+        self._set_wencai_status(f"查询中... (Cookie {len(self.wencai_cookie)} 字符, 请稍候)")
 
         def work():
             try:
@@ -7840,35 +8095,137 @@ class StockMonitorApp:
                 if res.get("ok"):
                     self._render_wencai(res["cols"], res["rows"])
                 else:
-                    self.wencai_status_var.set(res.get("err", "查询失败"))
+                    _err = res.get("err", "查询失败")
+                    _LOG.warning("问财查询失败: %s", _err)
+                    self._set_wencai_status(_err, error=True)
         except queue.Empty:
             pass
         if not self._stop:
             self.root.after(300, self._wencai_pump)
 
+    def _wc_text_w(self, text, heading=False):
+        """实测文字像素宽度; 无字体对象时按中文字宽估算。"""
+        f = self._wc_font_h if heading else self._wc_font
+        if f is None:
+            return int(sum(13 if ord(ch) > 127 else 7 for ch in str(text)))
+        return int(f.measure(str(text)))
+
+    def _wc_fit_text(self, text, width):
+        """文本超过列宽 width(像素) 时截断并加 …; 完整内容在悬停浮窗里看。"""
+        text = str(text)
+        if self._wc_text_w(text) + 12 <= width:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:                      # 二分找能放下的最长前缀
+            mid = (lo + hi + 1) // 2
+            if self._wc_text_w(text[:mid] + "…") + 12 <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo].rstrip() + "…") if lo > 0 else "…"
+
+    def _wencai_hover(self, event):
+        """鼠标停在被截断的单元格上 → 浮窗显示全文; 未截断的不弹。"""
+        try:
+            row = self.wctree.identify_row(event.y)
+            col = self.wctree.identify_column(event.x)
+            ci = int(col[1:]) - 1 if col.startswith("#") and col[1:].isdigit() else -1
+        except Exception:
+            return
+        key, full = None, ""
+        if row and 0 <= ci < len(self.wencai_cols):
+            try:
+                vals = self.wctree.item(row, "values") or ()
+                shown = str(vals[ci]) if ci < len(vals) else ""
+                if shown.endswith("…"):
+                    ridx = self.wctree.index(row)
+                    if 0 <= ridx < len(self.wencai_rows):
+                        r = self.wencai_rows[ridx]
+                        full = _wc_disp(r[ci]) if ci < len(r) else ""
+                        if full:
+                            key = (row, ci)
+            except Exception:
+                key, full = None, ""
+        if key == self._wc_tip_key:
+            return
+        self._wencai_hide_tip()
+        if key is not None:
+            self._wc_tip_key = key
+            self._wencai_show_tip(full, event.x_root, event.y_root)
+
+    def _wencai_show_tip(self, text, x_root, y_root):
+        try:
+            tip = tk.Toplevel(self.root)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            tip.configure(bg=BORDER)
+            lbl = tk.Label(tip, text=text[:600], bg=BG_CARD, fg=FG_TEXT,
+                           font=("Microsoft YaHei", 9), justify="left",
+                           wraplength=520, padx=8, pady=5)
+            lbl.pack(padx=1, pady=1)
+            tip.update_idletasks()
+            px, py = x_root + 14, y_root + 20
+            sw, sh = tip.winfo_screenwidth(), tip.winfo_screenheight()
+            tw, th = tip.winfo_reqwidth(), tip.winfo_reqheight()
+            px = max(0, min(px, sw - tw - 4))
+            py = max(0, min(py, sh - th - 4))
+            tip.geometry(f"+{px}+{py}")
+            tip.deiconify()
+            self._wc_tip = tip
+        except Exception:
+            self._wencai_hide_tip()
+
+    def _wencai_hide_tip(self):
+        t = getattr(self, "_wc_tip", None)
+        self._wc_tip = None
+        self._wc_tip_key = None
+        if t is not None:
+            try:
+                t.destroy()
+            except Exception:
+                pass
+
     def _render_wencai(self, cols, rows):
         rows = rows[:300]
-        shown = cols[:12]
         self.wencai_cols, self.wencai_rows = cols, rows
+        n = len(cols)
+        disps = [[_wc_disp(v) for v in (list(r[:n]) + [""] * max(0, n - len(r)))] for r in rows]
+        self._wencai_hide_tip()
         self.wctree.delete(*self.wctree.get_children())
-        self.wctree.configure(columns=shown)
-        for i, c in enumerate(shown):
-            w = 84 if c == "股票代码" else (120 if c == "股票简称" else 100)
-            self.wctree.heading(c, text=c, command=lambda col=c: self._sort_wencai(col))
-            self.wctree.column(c, width=w, anchor="w" if i < 2 else "e")
+        self.wctree.configure(columns=list(cols))
+        # 列宽自适应: 取表头与可见单元格文字的最大实测宽度 + 内边距, 再按列封顶。
+        # 超长文本(如概念列一大串)只在本列截断显示 …, 不会把其他列挤宽或挤到屏幕外
+        for i, c in enumerate(cols):
+            label = self._WENCAI_COL_LABEL.get(c, c)
+            need = max(self._wc_text_w(label, True), self._wc_text_w(c, True)) + 20
+            for d in disps:
+                if d[i]:
+                    m = self._wc_text_w(d[i]) + 20
+                    if m > need:
+                        need = m
+            cap = max(self._WENCAI_LONG_COL_MAX.get(c, self._WENCAI_COL_MAX), self._WENCAI_COL_MIN)
+            w = int(max(self._WENCAI_COL_MIN, min(need, cap)))
+            self._wc_widths[c] = w
+            self.wctree.heading(c, text=label, command=lambda col=c: self._sort_wencai(col))
+            self.wctree.column(c, width=w, minwidth=self._WENCAI_COL_MIN, stretch=False,
+                               anchor="w" if c in self._WENCAI_TEXT_COLS else "e")
         self._wencai_fill()
-        cap = " · 仅显示前300条" if len(rows) >= 300 else ""
-        extra = f" · 仅显示前12列(共{len(cols)}列)" if len(cols) > 12 else ""
-        self.wencai_status_var.set(
-            f"共 {len(rows)} 条{cap}{extra} · 表头排序 · 右键复制/查资讯 · 双击详情")
+        cap_txt = " · 仅显示前300条" if len(rows) >= 300 else ""
+        self._set_wencai_status(
+            f"共 {len(rows)} 条{cap_txt} · {len(cols)}列(列宽按文字自适应, 过长显示…悬停看全文) · "
+            f"表头排序 · 右键复制/查资讯 · 双击详情")
 
     def _wencai_fill(self):
+        self._wencai_hide_tip()
         self.wctree.delete(*self.wctree.get_children())
-        n = min(12, len(self.wencai_cols))
+        cols = self.wencai_cols
+        n = len(cols)
+        widths = [self._wc_widths.get(c, self._WENCAI_COL_MAX) for c in cols]
         for r in self.wencai_rows:
-            vals = [_wc_disp(v) for v in r[:n]]
-            while len(vals) < n:
-                vals.append("")
+            vals = []
+            for i in range(n):
+                t = _wc_disp(r[i]) if i < len(r) else ""
+                vals.append(self._wc_fit_text(t, widths[i]) if t else "")
             self.wctree.insert("", "end", values=vals)
 
     def _sort_wencai(self, col):
@@ -7892,7 +8249,7 @@ class StockMonitorApp:
 
     def _wencai_selected_code(self, item):
         vals = self.wctree.item(item, "values")
-        if not self.wencai_cols or "股票代码" not in self.wencai_cols[:12]:
+        if not self.wencai_cols or "股票代码" not in self.wencai_cols:
             return ""
         return _wc_code_of(vals[self.wencai_cols.index("股票代码")])
 
@@ -7951,7 +8308,7 @@ class StockMonitorApp:
             return
         self.wencai_query_var.set("，".join(parts))
         self.nb.select(self.tab_wencai)
-        self.wencai_status_var.set("已从选股器生成条件, 点「查询」执行 (需有效 cookie)")
+        self._set_wencai_status("已从选股器生成条件, 点「查询」执行 (需有效 cookie)")
 
     # ---------------- 关闭 ----------------
     def _on_close(self):

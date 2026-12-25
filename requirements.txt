@@ -7,19 +7,17 @@
 #   urllib.request    网络请求（腾讯/新浪/东财接口）
 #   json / os / queue / threading / time / webbrowser
 #   concurrent.futures 并发抓取
-#   importlib.util / shutil  问财可选依赖检测
+#   urllib.error      问财接口错误处理
 #
 # 因此核心功能直接运行即可：
 #   python stock_monitor.py
 #
 # ------------------------------------------------------------
-# 【可选】问财选股（第4个标签页）：
-#   pip install pywencai
-#   并安装 Node.js（pywencai 生成 hexin-v token 需要调用 node）
-#   另需浏览器登录态 cookie（问财接口有同花顺风控，匿名 403）：
-#     浏览器打开 www.iwencai.com → F12 → 控制台执行 document.cookie
-#     → 复制粘贴到「问财选股」页的 Cookie 输入框（存到本机 wencai_cookie.local，不入库）
-#   未安装以上依赖时，问财页仅提示不可用，其余功能不受影响。
+# 【问财选股】（第4个标签页，零依赖）：
+#   纯标准库直连同花顺 iwencai 新版网页接口，无需 pip 安装任何包，也无需 Node.js。
+#   只需要浏览器登录态 cookie（问财接口有同花顺风控，匿名 403）：
+#     浏览器打开 www.iwencai.com → F12 → 控制台执行 copy(document.cookie)
+#     → 在「问财选股」页 Cookie 框 Ctrl+V（存到本机 wencai_cookie.local，不入库）
 #
 # ------------------------------------------------------------
 # 个别平台注意：

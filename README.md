@@ -171,11 +171,15 @@ python executor.py --execute plan.json --live --yes
 > **安全**：API 只开「允许现货交易」，**关闭提现**，绑定 IP 白名单；先在测试网跑通。
 > 程序化交易有滑点、限价未成交、资金不足等风险，默认配置不构成投资建议。
 
-### 🗣 问财选股（可选，自然语言全市场筛选）
+### 🗣 问财选股（零依赖，自然语言全市场筛选）
 
 - 接入同花顺 iwencai：**一句话描述条件即筛全市场**，如
   `昨日涨幅1%到4%，今日涨幅4%到5%，今日涨幅大于昨日涨幅`（含财务条件：市盈率、市值、ROE…）
-- 预设条件下拉可直接填入；结果表**动态列**（问财返回什么指标就显示什么）
+- 预设条件下拉可直接填入（14 个：涨幅/量比、换手率、主力资金净流入/净流出等）；**所有查询**结果表都会
+  自动带上「公司行业」（所属同花顺行业）与「板块概念」（所属概念）两列，条件文本不用手写这两个词
+- 结果表**动态列**（问财返回什么指标就显示什么，全部列横向滚动查看）；代码/名称/行业/概念列固定排在前面
+- 列宽按文字**自适应**，单列封顶：超长文本（如一大串概念）显示 `…` 截断，鼠标悬停弹窗看全文，
+  不会把其他列挤宽或挤出屏幕
 - 表头点击排序；右键复制代码 / 查看24h资讯 / 公告；双击开详情
 - **选股器 → 「转问财」按钮**：把当前选股条件（涨幅区间/量比/换手/昨日对比/连涨/加速）
   自动翻译成问财查询并跳转执行
@@ -544,25 +548,23 @@ python factor_engine.py --limit 100 --lookback 160
 
 > 仅支持 A股。港股/美股公告在东方财富此接口无对应数据，暂不提供。
 
-### 问财选股（可选功能）
+### 问财选股（自然语言全市场筛选，零依赖）
 
-问财是本工具唯一的**可选依赖**功能，启用步骤：
+问财无需安装任何第三方包 / Node.js：程序用标准库直连同花顺 iwencai 新版网页接口
+`/unifiedwap/unified-wap/v2/result/get-robot-data`（表单 POST），结果超过 100 条时自动翻页（最多 300 条）。
+（2026 年起同花顺封禁了旧接口 `/customized/chart/get-robot-data`，`pip install pywencai` 的 0.13.1 已无法使用。）
 
-```bash
-pip install pywencai        # 会带装 pandas/requests 等
-# 另需安装 Node.js (pywencai 用它生成 hexin-v token): https://nodejs.org/
-```
-
-然后配置登录 cookie（问财接口有同花顺风控，匿名请求 403）：
+只需配置登录 cookie（问财接口有同花顺风控，匿名请求 403）：
 
 1. 浏览器打开 <www.iwencai.com>（建议先登录同花顺账号）
-2. 按 `F12` → 「控制台 / Console」→ 输入 `document.cookie` 回车
-3. 复制输出的完整字符串
-4. 粘贴到「问财选股」页的 **Cookie 输入框**（自动存到本地 `wencai_cookie.local`，重启保留，不入库）
+2. 按 `F12` → 「控制台 / Console」→ 输入 `copy(document.cookie)` 回车（整串复制到剪贴板）
+3. 在「问财选股」页的 **Cookie 输入框** Ctrl+V 粘贴（自动存到本地 `wencai_cookie.local`，重启保留，不入库）
+4. 点「查询」；查询条件的预设可从「预设」下拉直接填入。任何查询（预设或手写）程序都会在发给问财的
+   问题末尾自动追加 `所属同花顺行业，所属概念`（界面和预设里看不到这段，也不改变筛选条件与条数），
+   结果表固定多出「公司行业」「板块概念」两列；手写查询若已包含这两个词则不会重复追加
 
-> cookie 有有效期，失效后查询会报 `403 / Access Denied` 类提示，重新复制粘贴一次即可。
-
-未安装 pywencai / Node.js 时，问财页会显示不可用原因，**其余功能完全不受影响**（核心仍零依赖）。
+> cookie 有有效期；若查询报 `问财拒绝访问(HTTP 403)` 或 `Nginx forbidden`，多为被同花顺限流，
+> 稍等一两分钟再试，或重新登录后复制一次完整 `document.cookie`。
 
 ### 行业
 
@@ -589,7 +591,7 @@ pip install pywencai        # 会带装 pandas/requests 等
 | 美股日K | Yahoo chart（主）→ 东财 kline → Nasdaq historical | 用于技术面/昨日涨幅/评价；选股器与因子选股共用 |
 | 24h消息面（个股资讯） | 东方财富 `np-listapi.eastmoney.com`（主）→ 腾讯个股资讯 `proxy.finance.qq.com`（备用） | 三市场个股资讯，过滤近24h，关键词标注利好/利空 |
 | 7x24快讯 | 新浪 `zhibo.sina.com.cn`（主）→ 东财快讯 `newsapi.eastmoney.com`（备用） | 全球财经直播流（zhibo_id=152） |
-| 问财选股（可选） | 同花顺 `www.iwencai.com`（经 pywencai） | 自然语言筛选；需 pywencai + Node.js + 登录cookie |
+| 问财选股 | 同花顺 `www.iwencai.com`（stdlib 直连新版接口：`unifiedwap/.../v2/result/get-robot-data` + `gateway/landing/getdata` 翻页） | 自然语言筛选，A股全市场；零依赖，仅需浏览器登录 cookie（匿名 403） |
 | 行业 | 东方财富 F10 `emweb.securities.eastmoney.com` → push2 行情快照 `f127` → 本地 `style_cache.json` | 申万二级行业 |
 | 概念/板块 | 东方财富 `push2.eastmoney.com/api/qt/slist` | A股/ETF 所属板块 + 板块当日涨幅，磁盘缓存 1 天；接口失败时返回磁盘旧缓存 |
 | 公告消息 | 东方财富 `np-anotice-stock.eastmoney.com`（主）→ 新浪公告页 `vip.stock.finance.sina.com.cn`（备用） | A股公告，关键词标注利好/利空；空结果只缓存 60 秒 |
