@@ -179,7 +179,7 @@ python executor.py --execute plan.json --live --yes
 - 表头点击排序；右键复制代码 / 查看24h资讯 / 公告；双击开详情
 - **选股器 → 「转问财」按钮**：把当前选股条件（涨幅区间/量比/换手/昨日对比/连涨/加速）
   自动翻译成问财查询并跳转执行
-- 查询与 cookie 本地保存，重启后保留
+- 查询与 cookie 本地保存（cookie 存在 `wencai_cookie.local`，不入库），重启后保留
 
 ---
 
@@ -206,8 +206,9 @@ python stock_monitor.py
 > **多台机器 / 新电脑拉取**：仓库中已同步 `stock_monitor_config.json`（自选股列表与全部设置）、
 > `fina_cache.db`（日K/资金流/龙虎榜/估值/昨日指标缓存）以及行业、概念、风格缓存，
 > 新机器 `git clone` / `git pull` 后直接 `python stock_monitor.py` 即可看到同一份自选，并带缓存启动数据池。
-> 问财 cookie 属于敏感信息**不同步**（配置里该字段为空），需要在新机器的「问财选股」页重新粘贴；
-> `__pycache__`、`*.log`、`fina_cache.db-wal/-shm`、`stock_monitor_config.json.bak`、`llm_factor_prompt_*.txt`
+> 问财 cookie 属于敏感信息**不同步**（单独存在本机的 `wencai_cookie.local`，已 `.gitignore`），
+> 新机器把本机的 `wencai_cookie.local` 拷过去，或在「问财选股」页重新粘贴一次即可；
+> `__pycache__`、`*.log`、`fina_cache.db-wal/-shm`、`stock_monitor_config.json.bak`、`wencai_cookie.local`、`llm_factor_prompt_*.txt`
 > 都是本地运行时文件，已写入 `.gitignore`，不随仓库同步。
 
 ---
@@ -557,7 +558,7 @@ pip install pywencai        # 会带装 pandas/requests 等
 1. 浏览器打开 <www.iwencai.com>（建议先登录同花顺账号）
 2. 按 `F12` → 「控制台 / Console」→ 输入 `document.cookie` 回车
 3. 复制输出的完整字符串
-4. 粘贴到「问财选股」页的 **Cookie 输入框**（自动本地保存，重启保留）
+4. 粘贴到「问财选股」页的 **Cookie 输入框**（自动存到本地 `wencai_cookie.local`，重启保留，不入库）
 
 > cookie 有有效期，失效后查询会报 `403 / Access Denied` 类提示，重新复制粘贴一次即可。
 
@@ -722,6 +723,15 @@ pip install pywencai        # 会带装 pandas/requests 等
 | `screen_market` | 选股器市场：`a`=A股、`us`=美股、`etf`=ETF |
 | `factor_show_n` | 结果表显示前 N 只（20/50/100） |
 
+> 问财登录 cookie **不在此文件里**：单独保存在同目录的 `wencai_cookie.local`（纯文本，已加入 `.gitignore`，
+> 不随仓库同步）。旧版配置里若还留有 `wencai_cookie` 字段，启动时会自动迁移到该文件并从 config 中清掉。
+
+### `wencai_cookie.local`
+
+问财选股的登录 cookie，只有一行文本（就是浏览器 `document.cookie` 的输出）。仅本机使用、不入库：
+新机器可以直接把这个文件拷过去，或在「问财选股」页的 Cookie 输入框重新粘贴（点「查询」时自动保存）。
+写入配置时程序只会改 `stock_monitor_config.json`，不会再碰这个文件的格式。
+
 ### `industry_cache.json`
 
 行业磁盘缓存，可删除（会重新抓取）。
@@ -769,6 +779,7 @@ D:\1\fina
 ├── stock_monitor.log         # 运行错误日志（自动生成）
 ├── binance.log               # 币安操作日志（2MB 轮转，界面不展示）
 ├── binance_trades.jsonl      # 币安预检/下单日志（自动生成）
-├── .gitignore                # 忽略运行时临时文件（pyc/日志/WAL/配置备份/问财 cookie 备份）
+├── wencai_cookie.local       # 问财登录 cookie（仅本机，已 .gitignore，不随仓库同步）
+├── .gitignore                # 忽略运行时临时文件（pyc/日志/WAL/配置备份/问财 cookie）
 └── README.md                 # 本文档
 ```

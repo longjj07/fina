@@ -66,6 +66,43 @@ from tkinter import ttk, messagebox
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_monitor_config.json")
 
+
+def wencai_cookie_path():
+    """问财 cookie 的本地文件: 与配置同目录的 wencai_cookie.local(已 .gitignore, 不随仓库同步)。
+
+    路径跟随 CONFIG_FILE 所在目录, 测试重定向 CONFIG_FILE 时不会碰到真实 cookie 文件。
+    """
+    return os.path.join(os.path.dirname(os.path.abspath(CONFIG_FILE)),
+                        "wencai_cookie.local")
+
+
+def load_wencai_cookie():
+    try:
+        with open(wencai_cookie_path(), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def save_wencai_cookie(cookie):
+    cookie = (cookie or "").strip()
+    path = wencai_cookie_path()
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cookie)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        try:
+            _LOG.warning("问财 cookie 本地保存失败: %s", e)
+        except Exception:
+            pass
+        return False
+
+
 # 默认自选股: 美股 + A股 + 港股 混排示例
 DEFAULT_WATCHLIST = [
     "AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "TSLA", "AVGO", "AMD", "NFLX",
@@ -3884,6 +3921,7 @@ class StockMonitorApp:
 
     # ---------------- 配置 ----------------
     def _load_config(self):
+        _legacy_ck = ""
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -3895,7 +3933,11 @@ class StockMonitorApp:
             self.screen_market = str(cfg.get("screen_market", "a"))
             if self.screen_market not in ("a", "us", "etf"):
                 self.screen_market = "a"
-            self.wencai_cookie = str(cfg.get("wencai_cookie", ""))
+            self.wencai_cookie = load_wencai_cookie()
+            _legacy_ck = str(cfg.get("wencai_cookie", "") or "").strip()
+            if not self.wencai_cookie and _legacy_ck:
+                # 旧版 config 里带着 cookie: 用旧值, 稍后迁移到本地 wencai_cookie.local
+                self.wencai_cookie = _legacy_ck
             self.wencai_last_query = str(cfg.get("wencai_last_query", ""))
 
             def _ci(key, default, lo, hi):
@@ -3935,7 +3977,7 @@ class StockMonitorApp:
             self.cn_color = True
             self.watch_page = "all"
             self.screen_market = "a"
-            self.wencai_cookie = ""
+            self.wencai_cookie = load_wencai_cookie()
             self.wencai_last_query = ""
             self.factor_limit = 300
             self.factor_lookback = 250
@@ -3949,6 +3991,25 @@ class StockMonitorApp:
             self.factor_market = "all"
             self.factor_show_n = 50
         self.interval = max(1, min(3600, self.interval))
+        # 旧版把问财 cookie 写在 config 里: 迁移到本地 wencai_cookie.local, 并从 config/.bak 中清掉
+        if _legacy_ck and self.wencai_cookie:
+            if not load_wencai_cookie():
+                save_wencai_cookie(self.wencai_cookie)
+            if load_wencai_cookie():
+                self._drop_cookie_from_file(CONFIG_FILE)
+                self._drop_cookie_from_file(CONFIG_FILE + ".bak")
+
+    def _drop_cookie_from_file(self, path):
+        """去掉旧配置文件中残留的 wencai_cookie 字段(其余内容原样保留)。"""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and "wencai_cookie" in d:
+                d.pop("wencai_cookie", None)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(d, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def _save_config(self):
         try:
@@ -3958,12 +4019,13 @@ class StockMonitorApp:
                     shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
                 except Exception:
                     pass
+            # 问财 cookie 单独存本地 wencai_cookie.local, 不写入 config(避免随仓库同步)
+            save_wencai_cookie(getattr(self, "wencai_cookie", ""))
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump({"watchlist": self.watchlist, "interval": self.interval,
                            "cn_color": self.cn_color,
                            "watch_page": getattr(self, "watch_page", "all"),
                            "screen_market": getattr(self, "screen_market", "a"),
-                           "wencai_cookie": getattr(self, "wencai_cookie", ""),
                            "wencai_last_query": getattr(self, "wencai_last_query", ""),
                            "factor_limit": getattr(self, "factor_limit", 300),
                            "factor_lookback": getattr(self, "factor_lookback", 250),
@@ -7719,7 +7781,7 @@ class StockMonitorApp:
         ttk.Label(top2, text="Cookie:").pack(side="left")
         self.wencai_cookie_var = tk.StringVar(value=self.wencai_cookie)
         ttk.Entry(top2, textvariable=self.wencai_cookie_var, width=66).pack(side="left", padx=4)
-        ttk.Label(top2, text="浏览器打开 www.iwencai.com → F12 → 控制台执行 document.cookie → 复制粘贴(本地保存)",
+        ttk.Label(top2, text="浏览器打开 www.iwencai.com → F12 → 控制台执行 document.cookie → 复制粘贴(仅存本地 wencai_cookie.local，不入库)",
                   foreground=FG_MUTED).pack(side="left", padx=4)
 
         tf = ttk.Frame(self.tab_wencai, padding=(8, 4))

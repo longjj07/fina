@@ -9,8 +9,11 @@ __pycache__/
 fina_cache.db-wal
 fina_cache.db-shm
 
-# 配置备份（保存配置时自动生成，含问财 cookie，绝不上传）
+# 配置备份（保存配置时自动生成，绝不上传）
 stock_monitor_config.json.bak
+
+# 问财登录 cookie（只存本机，绝不入库）
+wencai_cookie.local
 
 # 导出给大模型的因子 prompt（本地分析用）
 llm_factor_prompt_*.txt
